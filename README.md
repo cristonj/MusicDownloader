@@ -17,6 +17,7 @@
 - Browse charts, and free music from the Internet Archive and Jamendo with each recording's license shown.
 - Import Spotify, Apple Music, and Amazon Music links. The app finds each song elsewhere, says which upload it chose and why, and flags any match it isn't sure of.
 - Check a playlist later and get only the songs added since.
+- Turn on the log to watch each step as it happens.
 
 **Sound**
 

@@ -1,5 +1,6 @@
 //! The window: what to add on top, the music in the middle, how and where to
 //! save it at the bottom.
+mod activity;
 mod browse;
 mod dialogs;
 mod recent;
@@ -126,6 +127,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     Panel::top("add").frame(bar(ui)).show(ui, |ui| add_bar(app, ui));
     Panel::bottom("save").frame(bar(ui)).show(ui, |ui| save_bar(app, ui));
     notices(app, ui);
+    if app.prefs.show_log {
+        activity::show(app, ui);
+    }
     match app.view {
         View::Tracks => tracks::show(app, ui),
         View::Recent => recent::show(app, ui),
@@ -148,6 +152,9 @@ fn shortcuts(app: &mut App, ui: &Ui) {
         ui.input(|input| input.raw.dropped_files.iter().map(|file| file.path().to_path_buf()).collect());
     if !dropped.is_empty() {
         app.add_files(dropped);
+    }
+    if ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::J)) {
+        app.prefs.show_log = !app.prefs.show_log;
     }
     if ui.ctx().text_edit_focused() || app.dialog.is_some() {
         return;
@@ -197,14 +204,9 @@ fn add_bar(app: &mut App, ui: &mut Ui) {
                 "Search"
             };
             let go = ui.add_sized([70.0, 30.0], Button::new(label));
-            ui.visuals_mut().selection.stroke.color = ui.visuals().selection.bg_fill;
-            let field = ui.add_sized(
-                [ui.available_width(), 30.0],
-                egui::TextEdit::singleline(&mut app.input)
-                    .id(Id::unique(FIELD))
-                    .hint_text("Paste links, or type to search")
-                    .margin(Margin::symmetric(8, 6)),
-            );
+            let width = ui.available_width();
+            let edit = egui::TextEdit::singleline(&mut app.input).id(Id::unique(FIELD));
+            let field = text_field(ui, edit.hint_text("Paste links, or type to search"), width);
             field.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Links or search"));
             let entered = field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
             if go.clicked() && empty {
@@ -218,6 +220,21 @@ fn add_bar(app: &mut App, ui: &mut Ui) {
             }
         });
     });
+}
+
+/// A text field, outlined in the accent colour while it is typed in. egui draws
+/// that outline and selected text in one colour, which would hide the text.
+fn text_field(ui: &mut Ui, edit: egui::TextEdit<'_>, width: f32) -> Response {
+    ui.scope(|ui| {
+        ui.visuals_mut().selection.stroke.width = 0.0;
+        let field = ui.add_sized([width, 30.0], edit.margin(Margin::symmetric(8, 6)));
+        if field.has_focus() {
+            let (corners, accent) = (ui.visuals().widgets.active.corner_radius, ui.visuals().selection.bg_fill);
+            ui.painter().rect_stroke(field.rect, corners, Stroke::new(1.0, accent), egui::StrokeKind::Inside);
+        }
+        field
+    })
+    .inner
 }
 
 /// One line for whatever needs saying: progress, results, or problems.
@@ -289,6 +306,10 @@ fn notices(app: &mut App, ui: &mut Ui) {
 fn save_bar(app: &mut App, ui: &mut Ui) {
     ui.horizontal(|ui| {
         export_options(app, ui);
+        // The narrowest window has room only for what saving needs.
+        if ui.available_width() > 260.0 && tab(ui, app.prefs.show_log, "Log") {
+            app.prefs.show_log = !app.prefs.show_log;
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if app.exporting() {
                 if ui.add_sized([120.0, 30.0], Button::new("Stop")).clicked() {
@@ -572,4 +593,24 @@ fn cover(app: &mut App, ui: &mut Ui, area: Rect, track: &Track, able: bool, hove
         painter.add(egui::Shape::convex_polygon(points, ink, Stroke::NONE));
     }
     response.on_hover_text(label)
+}
+
+#[cfg(test)]
+mod tests {
+    use egui_winit::clipboard::Clipboard;
+    /// Ctrl+V goes through the window library's own clipboard. Built without
+    /// its "clipboard" feature, that is an empty one no other program can fill.
+    #[test]
+    fn the_window_reads_what_other_programs_copy() {
+        // A build server may have no clipboard, or an empty one to fill.
+        // Anyone else's is only read.
+        let Ok(mut other) = arboard::Clipboard::new() else { return };
+        if std::env::var_os("CI").is_some() && other.set_text("https://example.com/copied").is_err() {
+            return;
+        }
+        let Ok(copied) = other.get_text() else { return };
+        // SAFETY: no display handle is passed, so none has to stay valid.
+        let pasted = unsafe { Clipboard::new(None) }.get();
+        assert!(pasted == Some(copied), "the window cannot read what was copied");
+    }
 }

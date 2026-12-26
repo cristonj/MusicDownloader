@@ -5,6 +5,7 @@ use std::{collections::HashSet, sync::Arc};
 use url::Url;
 
 use crate::{
+    activity,
     audio::sample_stream,
     extractor::{Extracted, extract},
     model::{
@@ -320,10 +321,17 @@ pub fn complete(mut track: Track, cancel: &Cancel) -> Track {
     // Those still queued when a list is stopped make no request at all.
     if track.pending == Pending::Match && !cancel.is_cancelled() {
         let refused = track.error.take();
-        let found = match &track.search {
-            Some(names) => find_match(names, &[], cancel),
-            None => Err(Error::other("No audio match was found.")),
-        };
+        let found = activity::during(track.title.as_str(), || {
+            activity::say("Looking for an upload");
+            let found = activity::check(match &track.search {
+                Some(names) => find_match(names, &[], cancel),
+                None => Err(Error::other("No audio match was found.")),
+            });
+            if let Ok(found) = &found {
+                activity::say(format!("Found {}, from {}", found.matched.title, found.matched.channel));
+            }
+            found
+        });
         track.pending = Pending::Nothing;
         match found {
             Ok(found) => apply_match(&mut track, found),

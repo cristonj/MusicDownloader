@@ -178,6 +178,7 @@ fn settings(app: &mut App, ui: &mut Ui) {
             super::set_theme(ui.ctx(), app.prefs.theme);
         }
     });
+    tick(ui, &mut app.prefs.show_log, "Show a log of each step (Ctrl+J)");
     tick(ui, &mut app.prefs.auto_update, "Update automatically");
     ui.horizontal(|ui| {
         let engine = tools::ytdlp_version().map(|version| format!(", yt-dlp {version}")).unwrap_or_default();

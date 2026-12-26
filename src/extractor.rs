@@ -11,7 +11,7 @@ use std::{
 use serde::{Deserialize, de::IgnoredAny};
 
 use crate::{
-    accounts,
+    accounts, activity,
     model::{MAX_TRACKS, extension_for, regex},
     quality::SourceQuality,
     tools,
@@ -111,7 +111,7 @@ fn base(url: &str, client: Client, work: &Path, cancel: &Cancel) -> Result<Comma
     let mut ytdlp = command(&tools::ytdlp());
     let session = if client == Client::SignedOut { Vec::new() } else { accounts::arguments(url, work, cancel)? };
     ytdlp
-        .args(["--ignore-config", "--no-warnings", "--socket-timeout", "15", "--retries", "3"])
+        .args(["--ignore-config", "--no-warnings", "--no-quiet", "--socket-timeout", "15", "--retries", "3"])
         .args(["--extractor-retries", "1", "--use-extractors", "youtube.*,soundcloud.*,bandcamp.*,jamendo.*"])
         .args(["--no-js-runtimes", "--js-runtimes"])
         .arg(format!("node:{}", tools::node().display()))
@@ -160,7 +160,24 @@ fn run_ytdlp(
     timeout: Option<Duration>,
     line: impl Fn(&str) -> bool + Sync,
 ) -> Result<crate::util::Output> {
-    run(std::mem::replace(ytdlp, Command::new("")), cancel, timeout, line)
+    let about = activity::about();
+    let output = run(std::mem::replace(ytdlp, Command::new("")), cancel, timeout, |text| {
+        // Its own account of what it is doing, apart from the data asked for.
+        if text.starts_with('[') {
+            // Where its temporary files go is of no interest.
+            if !text.starts_with("[download]") {
+                activity::during(about.clone(), || activity::say(text));
+            }
+            return true;
+        }
+        line(text)
+    })?;
+    if !output.status.success()
+        && let Some(verdict) = output.stderr.lines().rfind(|text| text.starts_with("ERROR:"))
+    {
+        activity::problem(verdict);
+    }
+    Ok(output)
 }
 /// Tries the source as configured, then the ways around a refusal that serve
 /// the same recording openly. Reports the first failure; later ones say less.
@@ -178,6 +195,7 @@ fn with_fallbacks<T>(url: &str, cancel: &Cancel, attempt: impl Fn(Client) -> Res
     }
     for client in others {
         cancel.check()?;
+        activity::say("Trying another way in");
         if let Ok(value) = attempt(client) {
             return Ok(value);
         }

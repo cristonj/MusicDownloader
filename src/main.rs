@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Downloads music from links, playlists, and searches.
 mod accounts;
+mod activity;
 mod app;
 mod art;
 mod audio;

@@ -13,6 +13,8 @@ use std::{
 
 use ureq::http::Response;
 
+use crate::activity;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Cancelled,
@@ -135,16 +137,19 @@ pub fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
 /// Runs `work` over every item on a few threads, keeping the items' order.
 pub fn parallel<T: Sync, R: Send>(items: &[T], threads: usize, work: impl Fn(usize, &T) -> R + Sync) -> Vec<R> {
     let next = AtomicUsize::new(0);
+    let about = activity::about();
     let results: Mutex<Vec<Option<R>>> = Mutex::new((0..items.len()).map(|_| None).collect());
     thread::scope(|scope| {
         for _ in 0..threads.min(items.len()) {
             scope.spawn(|| {
-                loop {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(item) = items.get(index) else { break };
-                    let result = work(index, item);
-                    lock(&results)[index] = Some(result);
-                }
+                activity::during(about.clone(), || {
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(index) else { break };
+                        let result = work(index, item);
+                        lock(&results)[index] = Some(result);
+                    }
+                });
             });
         }
     });

@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 use zip::ZipArchive;
 
 use crate::{
+    activity,
     update::latest_release,
     util::{Cancel, Error, Result, http_get, lock, save_body, write_whole},
 };
@@ -234,6 +235,7 @@ pub fn ensure(cancel: &Cancel, progress: impl Fn(&str, f32)) -> Result<()> {
         }
         let part = |value: f32| progress(tool.label, (index as f32 + value) / TOOLS.len() as f32);
         part(0.0);
+        activity::say(format!("Downloading {}", tool.label));
         let mut attempt = 0;
         loop {
             match install(tool, cancel, &part) {

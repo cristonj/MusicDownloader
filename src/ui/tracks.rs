@@ -253,8 +253,9 @@ fn state(ui: &mut Ui, area: Rect, track: &Track, act: &mut Option<Act>) {
         Status::Comparing => say(ui, "Comparing"),
         Status::Fetching | Status::Converting => {
             let verb = if track.status == Status::Fetching { "Downloading" } else { "Converting" };
+            let verb = format!("{verb} {:.0}%", track.progress * 100.0);
             let label = Rect::from_min_size(area.min + vec2(0.0, 9.0), vec2(area.width(), 16.0));
-            line(ui, label, At::Left, verb, FontId::proportional(SMALL), weak);
+            line(ui, label, At::Left, &verb, FontId::proportional(SMALL), weak);
             let rail = Rect::from_min_size(area.min + vec2(0.0, 31.0), vec2(area.width(), 4.0));
             ui.painter().rect_filled(rail, 2.0, ui.visuals().widgets.noninteractive.bg_stroke.color);
             let done = Rect::from_min_size(rail.min, vec2(rail.width() * track.progress.clamp(0.0, 1.0), 4.0));

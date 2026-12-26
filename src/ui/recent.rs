@@ -4,7 +4,9 @@ use eframe::egui::{
     pos2, vec2,
 };
 
-use super::{ART, At, BODY, ROW, Role, SMALL, bar, bold, cover, draw_cross, icon, line, row_width, title_lines};
+use super::{
+    ART, At, BODY, ROW, Role, SMALL, bar, bold, cover, draw_cross, icon, line, row_width, text_field, title_lines,
+};
 use crate::{
     app::{App, reveal},
     model::duration_label,
@@ -31,7 +33,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         }
         ui.horizontal(|ui| {
             let find = egui::TextEdit::singleline(&mut app.recent.find).hint_text("Find by song, artist, or playlist");
-            ui.add_sized([320.0, 30.0], find.margin(egui::Margin::symmetric(8, 6)));
+            text_field(ui, find, 320.0);
             ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                 if !app.recent.clearing {
                     app.recent.clearing =

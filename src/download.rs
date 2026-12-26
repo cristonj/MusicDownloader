@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::{
-    audio,
+    activity, audio,
     catalog::{better_source, find_match},
     extractor::{self, Download},
     model::{Format, Match, Preferences, Provider, Track, output_name, safe_filename},
@@ -45,6 +45,7 @@ pub fn fetch(track: &Track, folder: &Path, cancel: &Cancel, progress: impl Fn(f3
             if error.kind != Kind::Retry {
                 return Err(error);
             }
+            activity::say("Trying once more");
             cancel.sleep(Duration::from_millis(1500))?;
             // The first failure says more than its retry's.
             once().map_err(|retry| if retry.kind == Kind::Cancelled { retry } else { error })
@@ -62,11 +63,13 @@ pub fn fetch(track: &Track, folder: &Path, cancel: &Cancel, progress: impl Fn(f3
         if matches!(failure.kind, Kind::Cancelled | Kind::Account) {
             break;
         }
+        activity::say("Looking for another upload of this song");
         let Ok(found) = find_match(names, &tried, cancel) else {
             cancel.check()?;
             failure.message += " No other upload of this track was found.";
             break;
         };
+        activity::say(format!("Using another upload: {}, from {}", found.matched.title, found.matched.channel));
         tried.push(found.url.clone());
         match attempt(&found.url) {
             Ok(file) => return Ok(Fetched { file, replacement: Some((found.url, found.matched)) }),
@@ -123,8 +126,13 @@ pub fn export(
         static COMPARISONS: Slots = Slots::new(2);
         let _slot = COMPARISONS.take(cancel)?;
         report(Stage::Comparing, 0.0);
+        activity::say("Comparing uploads");
         better = better_source(track, cancel);
         cancel.check()?;
+        activity::say(match &better {
+            Some(choice) => format!("{} has a better-sounding upload", choice.provider.name()),
+            None => "The chosen upload is the best one".into(),
+        });
     }
     let chosen = better.map(|choice| Track {
         source_url: Some(choice.url),
@@ -137,10 +145,18 @@ pub fn export(
     let fetched = {
         let _slot = TRANSFERS.take(cancel)?;
         report(Stage::Fetching, 0.0);
+        activity::say("Downloading");
         fetch(track, work.path(), cancel, |value| report(Stage::Fetching, value * 0.5))?
     };
     report(Stage::Converting, 0.5);
     let Fetched { file, replacement } = fetched;
+    let size = fs::metadata(&file.path).map_or(0.0, |file| file.len() as f64 / 1e6);
+    let quality = file.quality.as_ref().map(|quality| format!(", {}", quality.label())).unwrap_or_default();
+    activity::say(format!("Got {size:.1} MB{quality}"));
+    activity::say(match prefs.format {
+        Format::Original => "Keeping the original audio".into(),
+        format => format!("Converting to {}", format.label()),
+    });
     let picked = chosen.as_ref().and_then(|track| track.source_url.clone().zip(track.matched.clone()));
     let replacement = replacement.or(picked);
     let lyrics = prefs.lyrics.then(|| lyrics::find(track)).flatten();
@@ -158,6 +174,7 @@ pub fn export(
         folder.push(safe_filename(collection));
     }
     let path = save(&done.path, &folder, &output_name(track, prefs.naming, &extension), track.file.is_some())?;
+    activity::say(format!("Saved {}", path.file_name().unwrap_or_default().to_string_lossy()));
     if let Some(lyrics) = &lyrics {
         // Players look for them beside the song, under its name.
         // One that is already there isn't this app's to replace.

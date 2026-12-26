@@ -188,6 +188,8 @@ pub struct Preferences {
     /// Measures other uploads before each download and takes the best.
     pub best_source: bool,
     pub auto_update: bool,
+    /// Shows each step as it happens, under the list.
+    pub show_log: bool,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -205,6 +207,7 @@ impl Default for Preferences {
             lyrics: false,
             best_source: false,
             auto_update: true,
+            show_log: false,
         }
     }
 }
@@ -248,8 +251,8 @@ impl Preferences {
     }
     /// Whether both save the same files in the same places.
     pub fn same_export(&self, other: &Self) -> bool {
-        let Self { theme, auto_update, playlist_files, .. } = *other;
-        Self { theme, auto_update, playlist_files, ..self.clone() } == *other
+        let Self { theme, auto_update, playlist_files, show_log, .. } = *other;
+        Self { theme, auto_update, playlist_files, show_log, ..self.clone() } == *other
     }
 }
 pub fn vorbis_label(bitrate: u32) -> &'static str {

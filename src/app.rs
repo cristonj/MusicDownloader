@@ -15,6 +15,7 @@ use eframe::egui::{self, Context};
 
 use crate::{
     accounts::{self, Service},
+    activity,
     art::ArtCache,
     audio, catalog,
     catalog::SourceChoice,
@@ -186,6 +187,7 @@ impl App {
                 app.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             });
         });
+        activity::show_in(ctx);
         let mut app = Self {
             mail,
             ctx: ctx.clone(),
@@ -466,7 +468,16 @@ impl App {
         self.notice = None;
         let (mail, cancel) = (self.mail.clone(), self.imports.clone());
         thread::spawn(move || {
-            let result = catalog::resolve(&link, &cancel);
+            let site = parse_link(&link).map_or("", |url| provider_for(&url).name());
+            let result = activity::during(site, || {
+                activity::say("Opening the link");
+                let result = activity::check(catalog::resolve(&link, &cancel));
+                if let Ok(listing) = &result {
+                    let count = listing.tracks.len();
+                    activity::say(format!("Found {count} track{}", if count == 1 { "" } else { "s" }));
+                }
+                result
+            });
             let stopped = cancel;
             mail.send(move |app| {
                 app.opening -= 1;
@@ -658,7 +669,10 @@ impl App {
         self.columns.insert(provider, Column::Loading);
         let (mail, query, cancel) = (self.mail.clone(), self.query.clone(), self.browsing.clone());
         thread::spawn(move || {
-            let result = feed::load(provider, &query, 50, fresh, &cancel);
+            let result = activity::during(provider.name(), || {
+                activity::say(if query.is_empty() { "Loading what's popular" } else { "Searching" });
+                activity::check(feed::load(provider, &query, 50, fresh, &cancel))
+            });
             mail.send(move |app| {
                 if !cancel.is_cancelled() {
                     app.columns.insert(
@@ -708,8 +722,10 @@ impl App {
             // More than the transfer and conversion limits, so neither starves.
             parallel(&queue, 10, |_, (track, cancel)| {
                 let id = track.id;
-                let result = download::export(track, &prefs, cancel, |stage, value| {
-                    mail.progress(id, stage, value);
+                let result = activity::during(track.title.as_str(), || {
+                    activity::check(download::export(track, &prefs, cancel, |stage, value| {
+                        mail.progress(id, stage, value);
+                    }))
                 });
                 let prefs = prefs.clone();
                 mail.send(move |app| app.exported(id, result, &prefs));
