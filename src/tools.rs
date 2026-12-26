@@ -29,12 +29,12 @@ pub fn home() -> PathBuf {
 }
 pub fn folder(name: &str) -> PathBuf {
     let path = home().join(name);
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    // Sessions are kept in here.
+    let _ = fs::create_dir_all(&path);
+    // Sessions are kept in here, out of other users' reach.
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    let _ = builder.create(&path);
+    if name.is_empty() {
+        let _ = fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    }
     path
 }
 /// Scratch space for one job, removed when dropped.

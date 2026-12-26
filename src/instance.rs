@@ -21,6 +21,7 @@ pub struct Instance {
     _lock: Option<File>,
     /// Where later copies can reach this one, and proof that they read it here.
     door: Option<(TcpListener, String)>,
+    closing: Cancel,
 }
 #[derive(Serialize, Deserialize)]
 struct Address {
@@ -39,7 +40,7 @@ fn address_file() -> PathBuf {
 pub fn hold() -> Option<Instance> {
     // A folder that can't be written to fails later, where it can be explained.
     let file = File::options().create(true).truncate(false).write(true).open(tools::folder("").join("lock"));
-    let Ok(lock) = file else { return Some(Instance { _lock: None, door: None }) };
+    let Ok(lock) = file else { return Some(Instance { _lock: None, door: None, closing: Cancel::default() }) };
     lock.try_lock().ok()?;
     let door = TcpListener::bind(("127.0.0.1", 0)).ok().and_then(|listener| {
         // Each hasher starts from the system's own randomness.
@@ -49,7 +50,7 @@ pub fn hold() -> Option<Instance> {
         write_whole(&address_file(), &serde_json::to_vec(&address).ok()?).ok()?;
         Some((listener, secret))
     });
-    Some(Instance { _lock: Some(lock), door })
+    Some(Instance { _lock: Some(lock), door, closing: Cancel::default() })
 }
 /// This copy's hold, or None once a running one has taken over the inputs.
 pub fn start(inputs: &[String]) -> Option<Instance> {
@@ -86,12 +87,19 @@ fn hand_over(inputs: &[String]) -> Option<()> {
     (answer == "ok").then_some(())
 }
 impl Instance {
+    pub fn close(&self) {
+        self.closing.cancel();
+    }
     /// Passes on what later copies were asked to open.
     pub fn listen(&mut self, open: impl Fn(Vec<String>) + Send + 'static) {
         let Some((listener, secret)) = self.door.take() else { return };
+        let closing = self.closing.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let _ = answer(stream, &secret, &open);
+                // A copy that is turned away waits for this one to finish closing.
+                if !closing.is_cancelled() {
+                    let _ = answer(stream, &secret, &open);
+                }
             }
         });
     }
@@ -117,9 +125,11 @@ mod tests {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let (sender, heard) = std::sync::mpsc::channel();
-        Instance { _lock: None, door: Some((listener, "right".into())) }.listen(move |inputs| {
-            sender.send(inputs).unwrap();
-        });
+        Instance { _lock: None, door: Some((listener, "right".into())), closing: Cancel::default() }.listen(
+            move |inputs| {
+                sender.send(inputs).unwrap();
+            },
+        );
         let ask = |secret: &str| {
             let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
             let request = Request { secret: secret.into(), inputs: vec![secret.into()] };

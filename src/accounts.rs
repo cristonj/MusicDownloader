@@ -102,6 +102,8 @@ struct State {
     jars: HashMap<Service, Jar>,
     revision: u64,
 }
+/// Held while a sign-in window's profile is read or removed.
+static READING: Mutex<()> = Mutex::new(());
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
     let saved: HashMap<String, String> =
         fs::read(file()).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
@@ -210,6 +212,7 @@ pub fn use_browser(service: Service, name: &str, cancel: &Cancel) -> Result<()> 
 }
 pub fn sign_out(service: Service) -> Result<()> {
     // The session goes even if the note of it can't be changed.
+    let _reading = lock(&READING);
     let forgotten = browser::forget_sign_in(service.key());
     set(service, None, None).and(forgotten)
 }
@@ -222,7 +225,6 @@ pub fn arguments(url: &str, work: &Path, cancel: &Cancel) -> Result<Vec<String>>
     if source != APP_WINDOW {
         return Ok(vec!["--cookies-from-browser".into(), source]);
     }
-    static READING: Mutex<()> = Mutex::new(());
     let _reading = lock(&READING);
     let fresh = lock(&STATE)
         .jars
@@ -232,6 +234,7 @@ pub fn arguments(url: &str, work: &Path, cancel: &Cancel) -> Result<Vec<String>>
     let text = match fresh {
         Some(text) => text,
         None => {
+            let before = revision();
             let cookies = browser::saved_cookies(service.key(), cancel)?;
             if !service.signed_in(&cookies) {
                 return Err(Error::new(
@@ -241,13 +244,15 @@ pub fn arguments(url: &str, work: &Path, cancel: &Cancel) -> Result<Vec<String>>
             }
             let jar = jar_from(service, &cookies);
             let text = jar.text.clone();
-            lock(&STATE).jars.insert(service, jar);
+            let mut state = lock(&STATE);
+            if state.revision == before {
+                state.jars.insert(service, jar);
+            }
             text
         }
     };
     let path = work.join("session.txt");
-    // In the app's own folder, which no other user can open.
-    fs::write(&path, text)?;
+    write_whole(&path, text.as_bytes())?;
     Ok(vec!["--cookies".into(), path.to_string_lossy().into_owned()])
 }
 pub fn connected(url: &str) -> bool {

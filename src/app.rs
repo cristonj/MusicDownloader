@@ -329,11 +329,13 @@ impl App {
     }
     pub fn check_updates(&mut self, asked: bool) {
         self.checking_updates = true;
+        let waiting = self.new_version.clone();
         let (mail, cancel) = (self.mail.clone(), self.closing.clone());
         thread::spawn(move || {
             // The tools a first start is still fetching are already current.
             let engine = tools::ensure(&cancel, |_, _| {}).and_then(|()| tools::update_ytdlp(&cancel, asked));
-            let program = update::update_app(&cancel);
+            // One that is waiting for a restart is still in use on Windows.
+            let program = waiting.map_or_else(|| update::update_app(&cancel), |version| Ok(Some(version)));
             mail.send(move |app| {
                 app.checking_updates = false;
                 if let Ok(Some(version)) = &program {
@@ -419,7 +421,7 @@ impl App {
             Some(link) => {
                 let view = self.view;
                 self.opened.insert(track.id);
-                self.open_link(link);
+                self.open(link, false, Some(track.id));
                 self.view = view;
             }
             None => self.add(vec![track]),
@@ -446,12 +448,13 @@ impl App {
     }
     /// Looks at a playlist again and lists only what isn't saved yet.
     pub fn check_playlist(&mut self, link: String) {
-        self.open(link, true);
+        self.open(link, true, None);
     }
     fn open_link(&mut self, link: String) {
-        self.open(link, false);
+        self.open(link, false, None);
     }
-    fn open(&mut self, link: String, only_new: bool) {
+    /// `row` is the one in Browse it was opened from.
+    fn open(&mut self, link: String, only_new: bool, row: Option<u64>) {
         if self.imports.is_cancelled() {
             self.imports = Cancel::default();
         }
@@ -464,6 +467,9 @@ impl App {
             let stopped = cancel;
             mail.send(move |app| {
                 app.opening -= 1;
+                if let Some(row) = row.filter(|_| result.is_err() || stopped.is_cancelled()) {
+                    app.opened.remove(&row);
+                }
                 if stopped.is_cancelled() {
                     return;
                 }
@@ -707,9 +713,10 @@ impl App {
     fn exported(&mut self, id: u64, result: Result<Exported>, prefs: &Preferences) {
         let current = prefs.same_export(&self.prefs);
         self.exports.remove(&id);
-        let Some(track) = self.track(id) else { return };
-        match result {
-            Ok(done) => {
+        // One removed while it was under way has nothing left to show.
+        match self.track(id).map(|track| (track, result)) {
+            None => {}
+            Some((track, Ok(done))) => {
                 track.status = Status::Done;
                 track.progress = 1.0;
                 track.selected = false;
@@ -730,8 +737,8 @@ impl App {
                 let result = self.recent.add(&saved, &done.path);
                 self.report(result);
             }
-            Err(error) if error.kind == Kind::Cancelled => track.reset(),
-            Err(error) => {
+            Some((track, Err(error))) if error.kind == Kind::Cancelled => track.reset(),
+            Some((track, Err(error))) => {
                 let account = error.kind == Kind::Account;
                 track.fail(error.message);
                 if account {
@@ -786,7 +793,9 @@ impl App {
         let Some(names) = self.track(id).and_then(|track| track.search.clone()) else { return };
         self.comparing.cancel();
         self.comparing = Cancel::default();
-        self.sources.retain(|_, sources| matches!(sources, Sources::Ready(_)));
+        // One cut short can be asked for again.
+        let whole = |(_, range): &(SourceChoice, Range)| !matches!(range, Range::Measuring);
+        self.sources.retain(|_, sources| matches!(sources, Sources::Ready(choices) if choices.iter().all(whole)));
         self.sources.insert(id, Sources::Loading);
         let (mail, cancel) = (self.mail.clone(), self.comparing.clone());
         thread::spawn(move || {
@@ -1049,6 +1058,9 @@ impl eframe::App for App {
         ui::show(self, ui);
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(instance) = &self.instance {
+            instance.close();
+        }
         self.save_queue();
         // Downloads run as other programs, which would outlive this one.
         self.stop_everything();

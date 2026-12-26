@@ -221,6 +221,7 @@ pub fn save_body(
             (since, then) = (Instant::now(), received);
             slow
         };
+        let lost = !matches!(read, Ok(1..));
         match read {
             Ok(0) if whole => break,
             Ok(count) if count > 0 => {
@@ -230,22 +231,26 @@ pub fn save_body(
                 if total.is_some_and(|total| received >= total) {
                     break;
                 }
-                if !crawling || again == 0 {
+                // Without a length there is no telling where to carry on from.
+                if !crawling || again == 0 || total.is_none() {
                     continue;
                 }
             }
-            _ if again == 0 => return Err(Error::retry("The transfer was interrupted. Try again.")),
+            _ if again == 0 || total.is_none() => return Err(Error::retry("The transfer was interrupted. Try again.")),
             _ => {}
         }
         again -= 1;
         // Only a server that agrees to continue can: anything else would start over.
-        let rest = http_get(url, &[("Range", &format!("bytes={received}-"))], None);
+        let range = format!("bytes={received}-");
+        let rest = http_get(url, &[("Range", &range), ("Accept-Encoding", "identity")], None);
         if let Ok(rest) = rest
             && rest.status().as_u16() == 206
             && total.is_some_and(|total| length(&rest) == total.checked_sub(received))
         {
             reader = rest.into_body().into_reader();
             (since, then) = (Instant::now(), received);
+        } else if lost {
+            return Err(Error::retry("The transfer was interrupted. Try again."));
         }
     }
     file.flush()?;

@@ -75,7 +75,11 @@ fn header(app: &mut App, ui: &mut Ui) {
         let tracks = format!("{total} track{}", if total == 1 { "" } else { "s" });
         let count = if chosen == total { tracks } else { format!("{chosen} of {tracks} selected") };
         let length = if seconds > 0.0 { format!(", {}", duration_label(Some(seconds))) } else { String::new() };
-        ui.label(if total > 0 { format!("{count}{length}") } else { "All saved".into() });
+        ui.label(match (total, done) {
+            (0, 0) => String::new(),
+            (0, _) => "All saved".into(),
+            _ => format!("{count}{length}"),
+        });
         if done > 0 && total > 0 {
             ui.weak(format!("{done} saved"));
         }
