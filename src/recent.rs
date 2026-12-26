@@ -1,7 +1,7 @@
 //! Everything saved so far, kept between sessions. Each finished download adds
 //! one line to a file, so a crash can lose at most the one being written.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -10,9 +10,10 @@ use std::{
 use chrono::{DateTime, Local, NaiveDate};
 use serde::{Deserialize, Serialize};
 
-use crate::model::{Track, safe_filename};
-
-const KEPT: usize = 5000;
+use crate::{
+    model::{Track, extension_for, safe_filename},
+    util::{Result, write_whole},
+};
 
 #[derive(Serialize, Deserialize)]
 struct Line {
@@ -23,32 +24,42 @@ struct Line {
 pub struct Saved {
     pub day: NaiveDate,
     line: Line,
-    /// Plays the finished file.
-    pub track: Track,
     /// Asked once per visit, since a folder can be on a slow drive.
     found: Option<bool>,
 }
 impl Saved {
     fn new(line: Line) -> Self {
-        let mut track = Track { file: Some(line.path.clone()), ..line.track.clone() };
-        track.search = None;
-        Self { day: line.saved.date_naive(), line, track, found: None }
+        Self { day: line.saved.date_naive(), line, found: None }
     }
     pub fn found(&mut self) -> bool {
         *self.found.get_or_insert_with(|| self.line.path.is_file())
+    }
+    pub fn track(&self) -> &Track {
+        &self.line.track
+    }
+    /// Plays the finished file.
+    pub fn playing(&self) -> Track {
+        let extension = extension_for(&self.line.path.to_string_lossy());
+        Track { file: Some(self.line.path.clone()), extension, search: None, ..self.line.track.clone() }
     }
     pub fn path(&self) -> &Path {
         &self.line.path
     }
     /// The same upload, ready to download once more.
     pub fn again(&self) -> Option<Track> {
-        let again = Track { id: Track::new("", "", self.track.provider).id, selected: true, ..self.line.track.clone() };
+        let again =
+            Track { id: Track::new("", "", self.line.track.provider).id, selected: true, ..self.line.track.clone() };
         again.playable().then_some(again)
     }
 }
 /// What makes two listings the same song, however they were found.
 pub fn key(track: &Track) -> String {
     format!("{}\n{}", track.title, track.artist).to_lowercase()
+}
+/// Two playlists can share a name, but not a link.
+pub fn list_of(track: &Track) -> Option<&str> {
+    track.collection.as_ref()?;
+    track.collection_url.as_deref().or(track.collection.as_deref())
 }
 /// The list as shown: days, the playlists in them, and single tracks.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -69,7 +80,11 @@ pub struct Recent {
     file: PathBuf,
     /// Oldest first, as in the file.
     pub saved: Vec<Saved>,
+    /// Where each song is in it.
+    places: HashMap<String, Vec<usize>>,
     pub find: String,
+    /// Whether clearing it all was asked for once already.
+    pub clearing: bool,
     rows: Vec<Row>,
     shown_for: Option<String>,
     opened: Vec<(NaiveDate, String)>,
@@ -78,91 +93,126 @@ impl Recent {
     pub fn load(file: PathBuf) -> Self {
         let text = fs::read_to_string(&file).unwrap_or_default();
         let lines = text.lines().filter_map(|line| serde_json::from_str(line).ok());
-        let mut saved: Vec<Saved> = lines.map(Saved::new).collect();
+        let saved: Vec<Saved> = lines.map(Saved::new).collect();
         let mut recent = Self {
             file,
-            saved: Vec::new(),
+            saved,
+            places: HashMap::new(),
             find: String::new(),
+            clearing: false,
             rows: Vec::new(),
             shown_for: None,
             opened: Vec::new(),
         };
-        if saved.len() > KEPT {
-            recent.saved = saved.split_off(saved.len() - KEPT);
-            recent.write();
-        } else {
-            recent.saved = saved;
-        }
+        recent.index();
         recent
     }
-    pub fn add(&mut self, track: &Track, path: &Path) {
-        let line = Line { saved: Local::now(), path: path.into(), track: track.clone() };
-        if let (Ok(json), Ok(mut file)) =
-            (serde_json::to_string(&line), OpenOptions::new().create(true).append(true).open(&self.file))
-        {
-            let _ = writeln!(file, "{json}");
+    fn index(&mut self) {
+        self.places.clear();
+        for (index, saved) in self.saved.iter().enumerate() {
+            self.places.entry(key(saved.track())).or_default().push(index);
         }
+    }
+    pub fn add(&mut self, track: &Track, path: &Path) -> Result<()> {
+        let line = Line { saved: Local::now(), path: path.into(), track: track.clone() };
+        let json = serde_json::to_string(&line).unwrap_or_default();
+        self.places.entry(key(track)).or_default().push(self.saved.len());
         self.saved.push(Saved::new(line));
         self.shown_for = None;
+        let mut file = OpenOptions::new().create(true).append(true).open(&self.file)?;
+        Ok(file.write_all(format!("{json}\n").as_bytes())?)
     }
     /// Whether this song is still where an earlier download put it.
     pub fn has(&mut self, track: &Track) -> bool {
-        let key = key(track);
-        self.saved.iter_mut().rev().filter(|saved| self::key(&saved.track) == key).any(Saved::found)
+        // Another recording of a song rarely lasts as long.
+        let same_length = |saved: &Saved| match (saved.line.track.duration, track.duration) {
+            (Some(a), Some(b)) => (a - b).abs() <= 5.0,
+            _ => true,
+        };
+        let places = self.places.get(&key(track)).map_or(&[][..], Vec::as_slice);
+        places.iter().rev().any(|&index| {
+            let saved = &mut self.saved[index];
+            same_length(saved) && saved.found()
+        })
     }
     /// Writes a playlist of everything saved from one playlist or album, in its
     /// own order, beside the files.
-    pub fn write_playlist(&mut self, collection: &str, folder: &Path) {
+    pub fn write_playlist(&mut self, list: &str, folder: &Path) -> Result<()> {
         let mut songs: Vec<(Option<u32>, String)> = Vec::new();
+        let (mut names, mut numbers) = (HashSet::new(), HashSet::new());
+        let mut title = None;
         for saved in self.saved.iter_mut().rev() {
-            let theirs =
-                saved.line.track.collection.as_deref() == Some(collection) && saved.line.path.parent() == Some(folder);
-            let Some(name) = saved.line.path.file_name().filter(|_| theirs) else { continue };
-            let name = name.to_string_lossy().into_owned();
-            let number = saved.line.track.number;
+            if list_of(saved.track()) != Some(list) || saved.path().parent() != Some(folder) || !saved.found() {
+                continue;
+            }
+            let Some(name) = saved.path().file_name().map(|name| name.to_string_lossy().into_owned()) else { continue };
+            let track = saved.track();
+            title = title.or_else(|| track.collection.clone());
             // The newest copy of each place in the list.
-            if !songs.iter().any(|song| song.1 == name || (number.is_some() && song.0 == number)) && saved.found() {
-                songs.push((number, name));
+            if names.insert(name.clone()) && track.number.is_none_or(|number| numbers.insert(number)) {
+                songs.push((track.number, name));
             }
         }
+        let Some(title) = title else { return Ok(()) };
         songs.sort();
-        let list: String = songs.into_iter().map(|(_, name)| name + "\n").collect();
-        let _ = fs::write(folder.join(format!("{}.m3u8", safe_filename(collection))), format!("#EXTM3U\n{list}"));
-    }
-    fn write(&self) {
-        let lines: Vec<String> =
-            self.saved.iter().filter_map(|saved| serde_json::to_string(&saved.line).ok()).collect();
-        let _ = fs::write(&self.file, lines.join("\n") + "\n");
+        // Says whose file it is, so no other playlist is ever replaced.
+        let mark = format!("#EXTM3U\n#MusicDownloader {list}\n");
+        let title = safe_filename(&title);
+        let file = (1..)
+            .map(|copy| if copy == 1 { format!("{title}.m3u8") } else { format!("{title} ({copy}).m3u8") })
+            .map(|name| folder.join(name))
+            .find(|file| !file.exists() || fs::read_to_string(file).is_ok_and(|text| text.starts_with(&mark)));
+        let songs: String = songs.into_iter().map(|(_, name)| name + "\n").collect();
+        write_whole(&file.unwrap_or_default(), (mark + &songs).as_bytes())
     }
     /// Forgets one entry, or all of them. The files stay.
-    pub fn forget(&mut self, index: Option<usize>) {
+    pub fn forget(&mut self, index: Option<usize>) -> Result<()> {
         match index {
-            Some(index) => drop(self.saved.remove(index)),
+            Some(index) => {
+                let (day, track) = (self.saved[index].day, self.saved[index].track().clone());
+                let mut at = 0;
+                self.saved.retain(|saved| {
+                    at += 1;
+                    // With the older copies its row in a playlist stood for.
+                    let copy = list_of(&track).is_some()
+                        && (saved.day, list_of(saved.track())) == (day, list_of(&track))
+                        && key(saved.track()) == key(&track);
+                    at - 1 != index && !copy
+                });
+            }
             None => self.saved.clear(),
         }
-        self.write();
+        self.clearing = false;
+        self.index();
         self.shown_for = None;
+        let lines = self.saved.iter().filter_map(|saved| serde_json::to_string(&saved.line).ok());
+        write_whole(&self.file, lines.map(|line| line + "\n").collect::<String>().as_bytes())
     }
     /// Looks at the disk again, for files moved while another view was open.
     pub fn refresh(&mut self) {
         self.saved.iter_mut().for_each(|saved| saved.found = None);
+        self.clearing = false;
     }
     pub fn toggle(&mut self, newest: usize) {
         let saved = &self.saved[newest];
-        let key = (saved.day, saved.line.track.collection.clone().unwrap_or_default());
+        let key = (saved.day, list_of(saved.track()).unwrap_or_default().to_string());
         match self.opened.iter().position(|opened| *opened == key) {
             Some(at) => drop(self.opened.remove(at)),
             None => self.opened.push(key),
         }
         self.shown_for = None;
     }
-    /// Worked out again only when the list or the search changes.
-    pub fn rows(&mut self) -> &[Row] {
+    /// Worked out again only when the list or the search changes. Lent out while
+    /// they are drawn, and given back with `put_rows`.
+    pub fn take_rows(&mut self) -> Vec<Row> {
         if self.shown_for.as_ref() != Some(&self.find) {
             self.rows = self.arrange();
             self.shown_for = Some(self.find.clone());
         }
-        &self.rows
+        std::mem::take(&mut self.rows)
+    }
+    pub fn put_rows(&mut self, rows: Vec<Row>) {
+        self.rows = rows;
     }
     fn arrange(&self) -> Vec<Row> {
         let find = self.find.to_lowercase();
@@ -194,8 +244,8 @@ impl Recent {
         let order: Vec<usize> = newest_first.collect();
         for &index in &order {
             let saved = &self.saved[index];
-            if let Some(collection) = &saved.line.track.collection {
-                groups.entry((saved.day, collection)).or_default().push(index);
+            if let Some(list) = list_of(saved.track()) {
+                groups.entry((saved.day, list)).or_default().push(index);
             }
         }
         let mut day = None;
@@ -204,14 +254,17 @@ impl Recent {
             if day.replace(saved.day) != Some(saved.day) {
                 rows.push(Row::Day(saved.day));
             }
-            let Some(collection) = &saved.line.track.collection else {
+            let Some(list) = list_of(saved.track()) else {
                 rows.push(Row::Track { index, inside: false });
                 continue;
             };
             // Shown whole where its newest track is; later ones are in it.
-            let Some(mut tracks) = groups.remove(&(saved.day, collection.as_str())) else { continue };
+            let Some(mut tracks) = groups.remove(&(saved.day, list)) else { continue };
+            // Newest first here, so a song saved twice shows as its latest copy.
+            let mut seen = HashSet::new();
+            tracks.retain(|&index| seen.insert(key(self.saved[index].track())));
             tracks.sort_by_key(|&index| self.saved[index].line.track.number.unwrap_or(u32::MAX));
-            let open = self.opened.iter().any(|(day, name)| *day == saved.day && name == collection);
+            let open = self.opened.iter().any(|(day, name)| *day == saved.day && name == list);
             rows.push(Row::Group { newest: index, count: tracks.len(), open });
             if open {
                 rows.extend(tracks.into_iter().map(|index| Row::Track { index, inside: true }));
@@ -247,14 +300,14 @@ mod tests {
         let file = folder.path().join("recent.jsonl");
         let song = folder.path().join("song.mp3");
         fs::write(&song, "audio").unwrap();
-        Recent::load(file.clone()).add(&track("One", None), &song);
+        Recent::load(file.clone()).add(&track("One", None), &song).unwrap();
         fs::OpenOptions::new().append(true).open(&file).unwrap().write_all(b"{\"cut off\n").unwrap();
-        Recent::load(file.clone()).add(&track("Two", None), Path::new("gone.mp3"));
+        Recent::load(file.clone()).add(&track("Two", None), Path::new("gone.mp3")).unwrap();
         let mut recent = Recent::load(file.clone());
-        assert_eq!(recent.saved.iter().map(|x| x.track.title.as_str()).collect::<Vec<_>>(), ["One", "Two"]);
+        assert_eq!(recent.saved.iter().map(|x| x.track().title.as_str()).collect::<Vec<_>>(), ["One", "Two"]);
         assert!(recent.saved[0].found() && !recent.saved[1].found());
         assert!(recent.saved[1].again().unwrap().playable());
-        recent.forget(Some(0));
+        recent.forget(Some(0)).unwrap();
         assert_eq!(Recent::load(file).saved.len(), 1);
     }
     #[test]
@@ -266,27 +319,37 @@ mod tests {
             if title != "Gone" {
                 fs::write(&path, "audio").unwrap();
             }
-            recent.add(&Track { number: Some(number), ..track(title, Some("Mix")) }, &path);
+            recent.add(&Track { number: Some(number), ..track(title, Some("Mix")) }, &path).unwrap();
         }
-        recent.write_playlist("Mix", folder.path());
-        assert_eq!(fs::read_to_string(folder.path().join("Mix.m3u8")).unwrap(), "#EXTM3U\nA.mp3\nB.mp3\n");
+        // Someone's own playlist of that name stays as it is.
+        fs::write(folder.path().join("Mix.m3u8"), "mine").unwrap();
+        for _ in 0..2 {
+            recent.write_playlist("Mix", folder.path()).unwrap();
+        }
+        let read = |name: &str| fs::read_to_string(folder.path().join(name)).unwrap();
+        assert_eq!(read("Mix.m3u8"), "mine");
+        assert_eq!(read("Mix (2).m3u8"), "#EXTM3U\n#MusicDownloader Mix\nA.mp3\nB.mp3\n");
+        assert!(!folder.path().join("Mix (3).m3u8").exists());
         assert!(recent.has(&track("a", None)) && !recent.has(&track("Gone", None)));
     }
     #[test]
     fn playlists_are_one_row_until_opened_or_searched() {
         let folder = tempfile::tempdir().unwrap();
         let mut recent = Recent::load(folder.path().join("recent.jsonl"));
-        for (title, collection) in [("A", Some("Mix")), ("Single", None), ("B", Some("Mix"))] {
-            recent.add(&track(title, collection), Path::new("x.mp3"));
+        for (title, collection) in [("A", Some("Mix")), ("Single", None), ("B", Some("Mix")), ("A", Some("Mix"))] {
+            recent.add(&track(title, collection), Path::new("x.mp3")).unwrap();
         }
         let day = recent.saved[0].day;
-        let group = |open| Row::Group { newest: 2, count: 2, open };
+        let group = |open| Row::Group { newest: 3, count: 2, open };
         let single = Row::Track { index: 1, inside: false };
-        assert_eq!(recent.rows(), [Row::Day(day), group(false), single]);
-        recent.toggle(2);
+        assert_eq!(recent.take_rows(), [Row::Day(day), group(false), single]);
+        recent.toggle(3);
         let inside = |index| Row::Track { index, inside: true };
-        assert_eq!(recent.rows(), [Row::Day(day), group(true), inside(2), inside(0), single]);
+        assert_eq!(recent.take_rows(), [Row::Day(day), group(true), inside(3), inside(2), single]);
         recent.find = "mix a".into();
-        assert_eq!(recent.rows().last(), Some(&Row::Track { index: 0, inside: false }));
+        assert_eq!(recent.take_rows().last(), Some(&Row::Track { index: 0, inside: false }));
+        // Removing it takes the copy it hid, too.
+        recent.forget(Some(3)).unwrap();
+        assert_eq!(recent.saved.iter().map(|saved| saved.track().title.as_str()).collect::<Vec<_>>(), ["Single", "B"]);
     }
 }

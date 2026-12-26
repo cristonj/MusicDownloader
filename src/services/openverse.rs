@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use super::license;
 use crate::{
-    model::{Provider, Track},
+    model::{Provider, Track, parse_link, provider_for},
     util::{clip, encode, http_get, read_json},
 };
 
@@ -21,7 +21,8 @@ fn read(song: &Value) -> Option<Track> {
         |key: &str| song[key].as_str().map(|x| x.replace("&quot;", "\"").replace("&#039;", "'").replace("&amp;", "&"));
     let mut track =
         Track::new(clip(&name("title")?, 300), clip(&name("creator").unwrap_or_default(), 200), Provider::Jamendo);
-    track.source_url = Some(song["foreign_landing_url"].as_str()?.into());
+    let link = parse_link(song["foreign_landing_url"].as_str()?).ok()?;
+    track.source_url = (provider_for(&link) == Provider::Jamendo).then(|| Some(link.into()))?;
     track.duration = song["duration"].as_f64().map(|x| x / 1000.0);
     track.license = song["license_url"].as_str().and_then(license);
     Some(track)

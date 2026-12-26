@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     browser, tools,
-    util::{Cancel, Error, Kind, Result, lock},
+    util::{Cancel, Error, Kind, Result, lock, write_whole},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -45,6 +45,13 @@ impl Service {
                 "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F"
             }
             Self::SoundCloud => "https://soundcloud.com/signin",
+        }
+    }
+    /// Its name in files.
+    fn key(self) -> &'static str {
+        match self {
+            Self::YouTube => "youtube",
+            Self::SoundCloud => "soundcloud",
         }
     }
     fn domain(self) -> &'static str {
@@ -101,8 +108,7 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
     let accounts = Service::ALL
         .into_iter()
         .filter_map(|service| {
-            let key = if service == Service::YouTube { "youtube" } else { "soundcloud" };
-            let source = saved.get(key)?;
+            let source = saved.get(service.key())?;
             (source == APP_WINDOW || BROWSERS.iter().any(|(id, _)| id == source)).then(|| (service, source.clone()))
         })
         .collect();
@@ -126,9 +132,7 @@ fn set(service: Service, source: Option<&str>, jar: Option<Jar>) -> Result<()> {
         None => state.jars.remove(&service),
     };
     state.revision += 1;
-    fs::create_dir_all(tools::home())?;
-    fs::write(file(), serde_json::to_vec(&state.accounts).unwrap_or_default())?;
-    Ok(())
+    write_whole(&file(), &serde_json::to_vec(&state.accounts).unwrap_or_default())
 }
 
 fn jar_from(service: Service, cookies: &[browser::Cookie]) -> Jar {
@@ -140,7 +144,10 @@ fn jar_from(service: Service, cookies: &[browser::Cookie]) -> Jar {
             continue;
         }
         // A tab or newline would let one cookie write another line.
-        if [&cookie.name, &cookie.value, &cookie.path].iter().any(|x| x.contains(|c: char| c.is_control())) {
+        if [&cookie.name, &cookie.value, &cookie.path, &cookie.domain]
+            .iter()
+            .any(|x| x.contains(|c: char| c.is_control()))
+        {
             continue;
         }
         let flag = |value: bool| if value { "TRUE" } else { "FALSE" };
@@ -161,8 +168,16 @@ fn jar_from(service: Service, cookies: &[browser::Cookie]) -> Jar {
 /// Opens the service's own site in a private browser window and waits for the
 /// listener to sign in and close it. The password never passes through here.
 pub fn sign_in(service: Service, cancel: &Cancel) -> Result<()> {
-    browser::open_sign_in(service.sign_in_url(), cancel)?;
-    let cookies = browser::saved_cookies(cancel)?;
+    let result = finish_sign_in(service, cancel);
+    if result.is_err() {
+        // Half a sign-in is of no use, and shouldn't stay on the disk.
+        browser::forget_sign_in(service.key())?;
+    }
+    result
+}
+fn finish_sign_in(service: Service, cancel: &Cancel) -> Result<()> {
+    browser::open_sign_in(service.key(), service.sign_in_url(), cancel)?;
+    let cookies = browser::saved_cookies(service.key(), cancel)?;
     if !service.signed_in(&cookies) {
         return Err(Error::new(
             Kind::Account,
@@ -190,13 +205,8 @@ pub fn use_browser(service: Service, name: &str, cancel: &Cancel) -> Result<()> 
     Ok(())
 }
 pub fn sign_out(service: Service) -> Result<()> {
-    let used_app = current().get(&service).is_some_and(|source| source == APP_WINDOW);
     set(service, None, None)?;
-    // The window's profile is shared, so it goes once nothing uses it.
-    if used_app && !current().values().any(|source| source == APP_WINDOW) {
-        browser::forget_sign_in();
-    }
-    Ok(())
+    browser::forget_sign_in(service.key())
 }
 
 /// yt-dlp's arguments for the account a link belongs to, if one is connected.
@@ -217,27 +227,22 @@ pub fn arguments(url: &str, work: &Path, cancel: &Cancel) -> Result<Vec<String>>
     let text = match fresh {
         Some(text) => text,
         None => {
-            let cookies = browser::saved_cookies(cancel)?;
+            let cookies = browser::saved_cookies(service.key(), cancel)?;
             if !service.signed_in(&cookies) {
                 return Err(Error::new(
                     Kind::Account,
                     format!("Your {} sign-in has expired. Open Accounts to sign in again.", service.name()),
                 ));
             }
-            let mut state = lock(&STATE);
-            for service in Service::ALL {
-                state.jars.insert(service, jar_from(service, &cookies));
-            }
-            state.jars[&service].text.clone()
+            let jar = jar_from(service, &cookies);
+            let text = jar.text.clone();
+            lock(&STATE).jars.insert(service, jar);
+            text
         }
     };
     let path = work.join("session.txt");
+    // In the app's own folder, which no other user can open.
     fs::write(&path, text)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-    }
     Ok(vec!["--cookies".into(), path.to_string_lossy().into_owned()])
 }
 pub fn connected(url: &str) -> bool {

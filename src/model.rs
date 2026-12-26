@@ -78,6 +78,23 @@ impl std::fmt::Display for Provider {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+pub enum Theme {
+    System,
+    Light,
+    Dark,
+}
+impl Theme {
+    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "Same as the system",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Naming {
     Artist,
     Number,
@@ -166,6 +183,7 @@ pub struct Preferences {
     /// Saves an .m3u8 with each playlist or album, in its own order.
     pub playlist_files: bool,
     pub naming: Naming,
+    pub theme: Theme,
     pub lyrics: bool,
     /// Measures other uploads before each download and takes the best.
     pub best_source: bool,
@@ -183,6 +201,7 @@ impl Default for Preferences {
             collection_folders: true,
             playlist_files: false,
             naming: Naming::Artist,
+            theme: Theme::System,
             lyrics: false,
             best_source: false,
             auto_update: true,
@@ -207,10 +226,8 @@ impl Preferences {
         }
         prefs
     }
-    pub fn save(&self, path: &Path) {
-        if let Ok(json) = serde_json::to_vec_pretty(self) {
-            let _ = std::fs::write(path, json);
-        }
+    pub fn save(&self, path: &Path) -> crate::util::Result<()> {
+        crate::util::write_whole(path, &serde_json::to_vec_pretty(self).unwrap_or_default())
     }
     pub fn output_folder(&self) -> PathBuf {
         self.folder.clone().unwrap_or_else(|| {
@@ -419,6 +436,7 @@ impl Track {
     }
     /// Forgets the finished file, after a change to what it should contain.
     pub fn reset(&mut self) {
+        self.selected |= self.status == Status::Done;
         self.output = None;
         self.measurement = None;
         self.warning = None;
@@ -563,7 +581,7 @@ pub fn output_name(track: &Track, naming: Naming, extension: &str) -> String {
     if let Some(number) = track.number.filter(|_| naming == Naming::Number) {
         name = format!("{number:02} {name}");
     }
-    format!("{}.{extension}", safe_filename(&name))
+    format!("{}.{}", safe_filename(&name), extension_for(extension))
 }
 pub fn duration_label(seconds: Option<f64>) -> String {
     match seconds {

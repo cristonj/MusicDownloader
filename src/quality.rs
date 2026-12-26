@@ -10,8 +10,6 @@ pub struct SourceQuality {
     pub bitrate_kbps: Option<f64>,
     pub sample_rate: Option<u32>,
     pub channels: Option<u32>,
-    /// The artist's own uploaded file rather than a stream of it.
-    pub original_file: bool,
 }
 impl SourceQuality {
     /// What tells one lossy upload from another.
@@ -98,7 +96,6 @@ pub fn parse_measurement(log: &str, bytes: u64) -> Measurement {
                 .captures(input)
                 .and_then(|found| found[1].parse().ok())
                 .or_else(|| duration.filter(|x| *x > 0.0).map(|x| bytes as f64 * 8.0 / x / 1000.0)),
-            original_file: false,
         },
         duration,
         integrated_lufs: last(&LUFS),

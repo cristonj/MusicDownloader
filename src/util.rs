@@ -55,7 +55,7 @@ impl From<std::io::Error> for Error {
         Self::other(match error.kind() {
             std::io::ErrorKind::StorageFull => "The disk is full.".into(),
             std::io::ErrorKind::PermissionDenied => {
-                "This folder can't be written to. Choose another one in Preferences.".into()
+                "This folder can't be written to. Choose another one in Settings.".into()
             }
             _ => format!("A file could not be read or written: {error}"),
         })
@@ -121,6 +121,15 @@ impl Drop for Slot<'_> {
         *lock(&self.0.free) += 1;
         self.0.wake.notify_one();
     }
+}
+
+/// Replaces a file in one step, so a crash leaves either the old or the new.
+pub fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
+    let new = path.with_extension("tmp");
+    let mut file = std::fs::File::create(&new)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(std::fs::rename(&new, path)?)
 }
 
 /// Runs `work` over every item on a few threads, keeping the items' order.
@@ -195,7 +204,9 @@ pub fn save_body(
     mut progress: impl FnMut(u64, Option<u64>),
 ) -> Result<u64> {
     let length = |response: &Body| response.headers().get("content-length")?.to_str().ok()?.parse::<u64>().ok();
-    let total = length(&response);
+    // A compressed answer's length says nothing about what comes out of it.
+    let packed = response.headers().contains_key("content-encoding");
+    let total = length(&response).filter(|_| !packed);
     let mut reader = response.into_body().into_reader();
     let mut file = std::fs::File::create(path)?;
     let mut buffer = vec![0; 128 * 1024];
@@ -216,6 +227,9 @@ pub fn save_body(
                 file.write_all(&buffer[..count])?;
                 received += count as u64;
                 progress(received, total);
+                if total.is_some_and(|total| received >= total) {
+                    break;
+                }
                 if !crawling || again == 0 {
                     continue;
                 }
@@ -228,7 +242,7 @@ pub fn save_body(
         let rest = http_get(url, &[("Range", &format!("bytes={received}-"))], None);
         if let Ok(rest) = rest
             && rest.status().as_u16() == 206
-            && total.is_some_and(|total| length(&rest) == Some(total - received))
+            && total.is_some_and(|total| length(&rest) == total.checked_sub(received))
         {
             reader = rest.into_body().into_reader();
             (since, then) = (Instant::now(), received);

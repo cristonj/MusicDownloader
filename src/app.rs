@@ -3,7 +3,10 @@
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::mpsc::{Receiver, Sender, channel},
+    sync::{
+        Arc, Mutex,
+        mpsc::{Receiver, Sender, channel},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -18,19 +21,22 @@ use crate::{
     download::{self, Exported, Stage},
     feed::{self, Feed},
     install,
-    model::{MAX_TRACKS, Pending, Preferences, Provider, Status, Track, parse_link},
+    instance::Instance,
+    model::{MAX_TRACKS, Pending, Preferences, Provider, Status, Track, parse_link, provider_for},
     player::Playing,
     quality::{Spectrum, length_warning},
     recent::{self, Recent},
     services::archive,
     tools, ui, update,
-    util::{Cancel, Error, Kind, Result, parallel},
+    util::{Cancel, Error, Kind, Result, lock, parallel, write_whole},
 };
 
 type Change = Box<dyn FnOnce(&mut App) + Send>;
 #[derive(Clone)]
 pub struct Mail {
     changes: Sender<Change>,
+    /// Only the latest of each download, however fast it reports.
+    progress: Arc<Mutex<HashMap<u64, (Stage, f32)>>>,
     ctx: Context,
 }
 impl Mail {
@@ -42,6 +48,13 @@ impl Mail {
     fn send_lazily(&self, change: impl FnOnce(&mut App) + Send + 'static) {
         let _ = self.changes.send(Box::new(change));
         self.ctx.request_repaint_after(Duration::from_millis(100));
+    }
+    fn progress(&self, id: u64, stage: Stage, value: f32) {
+        let mut progress = lock(&self.progress);
+        if progress.is_empty() {
+            self.ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        progress.insert(id, (stage, value));
     }
 }
 
@@ -128,26 +141,48 @@ pub struct App {
     previewing: Cancel,
 
     pub accounts: accounts::Accounts,
-    pub signing_in: Option<Service>,
+    /// Which service, and the browser its session is being read from, if any.
+    pub signing_in: Option<(Service, Option<&'static str>)>,
     pub account_error: Option<(Service, String)>,
     signing: Cancel,
+    /// Stops whatever else is still going when the app closes.
+    closing: Cancel,
+    /// Archive rows in Browse whose album was added.
+    pub opened: HashSet<u64>,
+    /// The track being previewed, which may be in no list.
+    pub preview_name: String,
     pub new_version: Option<String>,
     pub checking_updates: bool,
+    instance: Option<Instance>,
+    /// What to run once this copy has closed and let go of its files.
+    successor: Option<PathBuf>,
 }
 
 fn prefs_file() -> PathBuf {
     tools::folder("").join("settings.json")
 }
+fn queue_file() -> PathBuf {
+    tools::folder("").join("queue.json")
+}
 impl App {
     /// `inputs` are links and files to start with, as when files are dropped
     /// on the program or opened with it.
-    pub fn new(ctx: &Context, inputs: Vec<String>) -> Self {
-        ui::style(ctx);
-        let (changes_in, changes) = channel();
+    pub fn new(ctx: &Context, mut instance: Instance, inputs: Vec<String>) -> Self {
         let prefs = Preferences::load(&prefs_file());
+        ui::style(ctx, prefs.theme);
+        let (changes_in, changes) = channel();
         let first_run = !prefs_file().exists();
+        let mail = Mail { changes: changes_in, progress: Arc::default(), ctx: ctx.clone() };
+        let later = mail.clone();
+        instance.listen(move |inputs| {
+            later.send(|app| {
+                app.open_inputs(inputs);
+                app.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                app.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            });
+        });
         let mut app = Self {
-            mail: Mail { changes: changes_in, ctx: ctx.clone() },
+            mail,
             ctx: ctx.clone(),
             changes,
             saved_prefs: prefs.clone(),
@@ -185,25 +220,35 @@ impl App {
             signing_in: None,
             account_error: None,
             signing: Cancel::default(),
+            closing: Cancel::default(),
+            opened: HashSet::new(),
+            preview_name: String::new(),
             new_version: None,
             checking_updates: false,
+            instance: Some(instance),
+            successor: None,
         };
         if !first_run {
             app.start_up();
         }
         app.restore_queue();
-        let (files, links): (Vec<_>, Vec<_>) = inputs.into_iter().partition(|input| Path::new(input).exists());
-        app.add_files(&files.into_iter().map(PathBuf::from).collect::<Vec<_>>());
-        app.input = links.join(" ");
-        app.submit();
+        app.open_inputs(inputs);
         app
     }
+    fn open_inputs(&mut self, inputs: Vec<String>) {
+        let (files, links): (Vec<_>, Vec<_>) = inputs.into_iter().partition(|input| Path::new(input).exists());
+        if !files.is_empty() {
+            self.add_files(files.into_iter().map(PathBuf::from).collect());
+        }
+        let links = links.join(" ");
+        if self.setup.is_some() {
+            self.input = links;
+        } else {
+            self.take_input(&links);
+        }
+    }
     fn start_up(&mut self) {
-        thread::spawn(|| {
-            tools::clean_up();
-            update::clean_up();
-            install::refresh();
-        });
+        thread::spawn(install::refresh);
         self.prepare_tools();
         if self.prefs.auto_update {
             self.check_updates(false);
@@ -217,11 +262,11 @@ impl App {
         setup.progress = Some(("Installing".into(), 0.0));
         setup.error = None;
         let (install, desktop) = (setup.install, setup.desktop);
-        let mail = self.mail.clone();
+        let (mail, cancel) = (self.mail.clone(), self.closing.clone());
         thread::spawn(move || {
             let report = mail.clone();
             let work = || -> Result<Option<PathBuf>> {
-                tools::ensure(&Cancel::default(), |label, done| {
+                tools::ensure(&cancel, |label, done| {
                     let label = format!("Downloading {label}");
                     report.send_lazily(move |app| {
                         if let Some(setup) = &mut app.setup {
@@ -245,25 +290,27 @@ impl App {
     }
     fn finish_setup(&mut self, installed: Option<PathBuf>) {
         self.setup = None;
-        self.prefs.save(&prefs_file());
-        self.saved_prefs = self.prefs.clone();
+        self.save_prefs();
         // Carry on in the installed copy, which is the one that stays.
-        if let Some(program) = installed
-            && update::start(&program).is_ok()
-        {
-            return self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        match installed {
+            Some(program) => self.close_for(program),
+            None => self.start_up(),
         }
-        self.start_up();
+    }
+    fn save_prefs(&mut self) {
+        self.saved_prefs = self.prefs.clone();
+        let result = self.prefs.save(&prefs_file());
+        self.report(result);
     }
     pub fn prepare_tools(&mut self) {
         if tools::ready() {
             return;
         }
         self.tools_progress = Some((String::new(), 0.0));
-        let mail = self.mail.clone();
+        let (mail, cancel) = (self.mail.clone(), self.closing.clone());
         thread::spawn(move || {
             let report = mail.clone();
-            let result = tools::ensure(&Cancel::default(), |label, done| {
+            let result = tools::ensure(&cancel, |label, done| {
                 let label = label.to_string();
                 report.send_lazily(move |app| app.tools_progress = Some((label, done)));
             });
@@ -277,32 +324,34 @@ impl App {
     }
     pub fn check_updates(&mut self, asked: bool) {
         self.checking_updates = true;
-        let mail = self.mail.clone();
+        let (mail, cancel) = (self.mail.clone(), self.closing.clone());
         thread::spawn(move || {
-            let cancel = Cancel::default();
             // The tools a first start is still fetching are already current.
-            let result = tools::ensure(&cancel, |_, _| {})
-                .and_then(|()| tools::update_ytdlp(&cancel, asked))
-                .and_then(|engine| Ok((engine, update::update_app(&cancel)?)));
+            let engine = tools::ensure(&cancel, |_, _| {}).and_then(|()| tools::update_ytdlp(&cancel, asked));
+            let program = update::update_app(&cancel);
             mail.send(move |app| {
                 app.checking_updates = false;
-                match result {
-                    Ok((_, Some(version))) => app.new_version = Some(version),
-                    Ok((Some(engine), None)) if asked => {
-                        app.notify(format!("Download engine updated to {engine}."), false)
-                    }
-                    Ok(_) if asked => app.notify("Everything is up to date.", false),
-                    Err(error) if asked => app.notify(error.message, true),
+                if let Ok(Some(version)) = &program {
+                    app.new_version = Some(version.clone());
+                }
+                if !asked {
+                    return;
+                }
+                match (engine, program) {
+                    (Err(error), _) | (_, Err(error)) => app.notify(error.message, true),
+                    (Ok(Some(engine)), _) => app.notify(format!("Download engine updated to {engine}."), false),
+                    (_, Ok(None)) => app.notify("Everything is up to date.", false),
                     _ => {}
                 }
             });
         });
     }
     pub fn restart(&mut self) {
-        match update::start(&update::PROGRAM) {
-            Ok(()) => self.ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-            Err(error) => self.notify(error.message, true),
-        }
+        self.close_for(update::PROGRAM.clone());
+    }
+    fn close_for(&mut self, program: PathBuf) {
+        self.successor = Some(program);
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     // ---- Shared state
@@ -313,11 +362,13 @@ impl App {
         self.notice = Some(Notice { text: text.into(), error, folder: None, until });
         self.ctx.request_repaint_after(until - Instant::now());
     }
+    pub fn report(&mut self, result: Result<()>) {
+        if let Err(error) = result {
+            self.notify(error.message, true);
+        }
+    }
     pub fn track(&mut self, id: u64) -> Option<&mut Track> {
         self.tracks.iter_mut().find(|track| track.id == id)
-    }
-    pub fn has(&self, id: u64) -> bool {
-        self.tracks.iter().any(|track| track.id == id)
     }
     pub fn exporting(&self) -> bool {
         self.tracks.iter().any(|track| track.status.working())
@@ -342,26 +393,51 @@ impl App {
     /// One field takes links, several links at once, or words to search for.
     pub fn submit(&mut self) {
         let input = std::mem::take(&mut self.input);
-        let input = input.trim();
-        if input.is_empty() {
-            return;
+        self.take_input(&input);
+    }
+    fn take_input(&mut self, input: &str) {
+        let (links, unusable) = links_in(input);
+        if links.is_empty() && !unusable && !input.trim().is_empty() {
+            return self.search(input.trim().into());
         }
-        let links: Vec<String> =
-            input.split_whitespace().filter(|part| parse_link(part).is_ok()).map(String::from).collect();
-        if links.is_empty() || links.len() < input.split_whitespace().count() {
-            self.search(input.into());
-        } else {
-            for link in links {
-                self.open_link(link);
-            }
+        for link in links {
+            self.open_link(link);
+        }
+        // Never searched for, since a link can hold something private.
+        if unusable {
+            self.notify("That link can't be used. Paste a complete one that starts with https://.", true);
         }
     }
     /// Adds a row from Browse. Internet Archive rows are whole albums.
     pub fn add_found(&mut self, track: Track) {
         match track.source_url.clone().filter(|url| archive::is_item(url)) {
-            Some(link) => self.open_link(link),
+            Some(link) => {
+                let view = self.view;
+                self.opened.insert(track.id);
+                self.open_link(link);
+                self.view = view;
+            }
             None => self.add(vec![track]),
         }
+    }
+    /// Saves a song from Recent once more.
+    pub fn download_again(&mut self, track: Track) {
+        let (id, wanted) = (track.id, place(&track));
+        let listed = self.tracks.iter_mut().find(|track| place(track) == wanted);
+        let id = match listed {
+            Some(track) => {
+                if track.status == Status::Done {
+                    track.reset();
+                }
+                track.id
+            }
+            None => {
+                self.add(vec![track]);
+                id
+            }
+        };
+        self.export(&[id]);
+        self.view = View::Tracks;
     }
     /// Looks at a playlist again and lists only what isn't saved yet.
     pub fn check_playlist(&mut self, link: String) {
@@ -380,8 +456,12 @@ impl App {
         let (mail, cancel) = (self.mail.clone(), self.imports.clone());
         thread::spawn(move || {
             let result = catalog::resolve(&link, &cancel);
+            let stopped = cancel;
             mail.send(move |app| {
                 app.opening -= 1;
+                if stopped.is_cancelled() {
+                    return;
+                }
                 match result {
                     Ok(listing) => {
                         if let Some(notice) = listing.notice {
@@ -396,7 +476,6 @@ impl App {
                         }
                         app.add(tracks);
                     }
-                    Err(error) if error.kind == Kind::Cancelled => {}
                     Err(error) => {
                         // Links that failed go back where they can be tried again.
                         let failed =
@@ -419,36 +498,46 @@ impl App {
         }
         self.notify(error.message, true);
     }
-    pub fn add_files(&mut self, paths: &[PathBuf]) {
-        let mut tracks = Vec::new();
-        for path in paths {
-            // A dropped folder means the audio inside it.
-            let found: Vec<PathBuf> = if path.is_dir() {
+    pub fn add_files(&mut self, paths: Vec<PathBuf>) {
+        if self.imports.is_cancelled() {
+            self.imports = Cancel::default();
+        }
+        self.opening += 1;
+        self.view = View::Tracks;
+        let (mail, cancel) = (self.mail.clone(), self.imports.clone());
+        thread::spawn(move || {
+            let (mut tracks, mut problem) = (Vec::new(), None);
+            for path in paths {
+                if !path.is_dir() {
+                    match Track::from_file(&path) {
+                        Ok(track) => tracks.push(track),
+                        Err(error) => problem = Some(error),
+                    }
+                    continue;
+                }
+                // A dropped folder means the audio inside it.
                 let mut files: Vec<PathBuf> =
                     std::fs::read_dir(path).into_iter().flatten().flatten().map(|entry| entry.path()).collect();
-                files.retain(|file| Track::from_file(file).is_ok());
                 files.sort();
-                files
-            } else {
-                vec![path.clone()]
-            };
-            for file in found {
-                match Track::from_file(&file) {
-                    Ok(track) => tracks.push(track),
-                    Err(error) => self.notify(error.message, true),
-                }
+                tracks.extend(files.iter().filter_map(|file| Track::from_file(file).ok()));
             }
-        }
-        self.add(tracks);
-        self.view = View::Tracks;
+            mail.send(move |app| {
+                app.opening -= 1;
+                if cancel.is_cancelled() {
+                    return;
+                }
+                if tracks.is_empty() && problem.is_none() {
+                    app.notify("That folder has no audio files in it.", true);
+                }
+                app.add(tracks);
+                app.report(problem.map_or(Ok(()), Err));
+            });
+        });
     }
     /// Lists tracks at once, then finds the audio for those that need it.
     pub fn add(&mut self, tracks: Vec<Track>) {
         if self.tracks.len() + tracks.len() > MAX_TRACKS {
             return self.notify(format!("The list holds up to {MAX_TRACKS} tracks. Clear it to add these."), true);
-        }
-        if self.imports.is_cancelled() {
-            self.imports = Cancel::default();
         }
         let listed: HashSet<_> = self.tracks.iter().map(place).collect();
         let (all, mut tracks) = (tracks.len(), tracks);
@@ -463,12 +552,18 @@ impl App {
         let pending: Vec<Track> = tracks.iter().filter(|track| track.pending != Pending::Nothing).cloned().collect();
         self.tracks.extend(tracks);
         self.save_queue();
-        if pending.is_empty() {
-            return;
+        if !pending.is_empty() {
+            self.find_audio(pending);
+        }
+    }
+    /// Finds an upload for each, a few at a time.
+    fn find_audio(&mut self, tracks: Vec<Track>) {
+        if self.imports.is_cancelled() {
+            self.imports = Cancel::default();
         }
         let (mail, cancel) = (self.mail.clone(), self.imports.clone());
         thread::spawn(move || {
-            parallel(&pending, 6, |_, track| {
+            parallel(&tracks, 6, |_, track| {
                 let id = track.id;
                 let done = catalog::complete(track.clone(), &cancel);
                 let cancelled = cancel.is_cancelled();
@@ -485,14 +580,16 @@ impl App {
         });
     }
     /// Tries again to find audio for tracks that have none.
-    pub fn retry_match(&mut self, id: u64) {
-        let Some(track) = self.track(id) else { return };
-        track.status = Status::Matching;
-        track.error = None;
-        track.pending = Pending::Match;
-        let track = track.clone();
-        self.tracks.retain(|other| other.id != id);
-        self.add(vec![track]);
+    pub fn retry_matches(&mut self, ids: &[u64]) {
+        let ids: HashSet<u64> = ids.iter().copied().collect();
+        let mut again = Vec::new();
+        for track in self.tracks.iter_mut().filter(|track| ids.contains(&track.id)) {
+            track.status = Status::Matching;
+            track.error = None;
+            track.pending = Pending::Match;
+            again.push(track.clone());
+        }
+        self.find_audio(again);
     }
     pub fn stop_adding(&mut self) {
         self.imports.cancel();
@@ -512,6 +609,8 @@ impl App {
         self.tracks.retain(|track| track.status.working());
         self.open = None;
         self.sources.clear();
+        self.opened.clear();
+        self.save_queue();
     }
 
     // ---- Browsing
@@ -549,6 +648,7 @@ impl App {
         if !self.exporting() {
             self.run.clear();
         }
+        let ids: HashSet<u64> = ids.iter().copied().collect();
         let mut queue = Vec::new();
         for track in &mut self.tracks {
             if !ids.contains(&track.id) || track.status.working() || !track.playable() {
@@ -578,16 +678,7 @@ impl App {
             parallel(&queue, 10, |_, (track, cancel)| {
                 let id = track.id;
                 let result = download::export(track, &prefs, cancel, |stage, value| {
-                    mail.send_lazily(move |app| {
-                        if let Some(track) = app.track(id).filter(|track| track.status.working()) {
-                            track.progress = value;
-                            track.status = match stage {
-                                Stage::Comparing => Status::Comparing,
-                                Stage::Fetching => Status::Fetching,
-                                Stage::Converting => Status::Converting,
-                            };
-                        }
-                    });
+                    mail.progress(id, stage, value);
                 });
                 let prefs = prefs.clone();
                 mail.send(move |app| app.exported(id, result, &prefs));
@@ -602,7 +693,7 @@ impl App {
             Ok(done) => {
                 track.status = Status::Done;
                 track.progress = 1.0;
-                track.extension = done.extension;
+                track.selected = false;
                 track.quality = done.quality.or(track.quality.take());
                 track.measurement = done.measurement;
                 track.warning = done.warning;
@@ -617,7 +708,8 @@ impl App {
                 if !current {
                     track.reset();
                 }
-                self.recent.add(&saved, &done.path);
+                let result = self.recent.add(&saved, &done.path);
+                self.report(result);
             }
             Err(error) if error.kind == Kind::Cancelled => track.reset(),
             Err(error) => {
@@ -642,21 +734,25 @@ impl App {
             if self.prefs.playlist_files {
                 let mut lists: Vec<(String, PathBuf)> = Vec::new();
                 for track in self.tracks.iter().filter(|track| self.run.binary_search(&track.id).is_ok()) {
-                    if let (Some(name), Some(folder)) =
-                        (&track.collection, track.output.as_ref().and_then(|path| path.parent()))
+                    if let (Some(list), Some(folder)) =
+                        (recent::list_of(track), track.output.as_ref().and_then(|path| path.parent()))
                     {
-                        lists.push((name.clone(), folder.into()));
+                        lists.push((list.into(), folder.into()));
                     }
                 }
                 lists.sort();
                 lists.dedup();
-                lists.iter().for_each(|(name, folder)| self.recent.write_playlist(name, folder));
+                for (list, folder) in lists {
+                    let result = self.recent.write_playlist(&list, &folder);
+                    self.report(result);
+                }
             }
             self.ctx
                 .send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
-            let folder = self.tracks.iter().find(|track| track.id == id).and_then(|track| track.output.clone());
+            let in_run = |track: &&Track| self.run.binary_search(&track.id).is_ok();
+            let folder = self.tracks.iter().filter(in_run).find_map(|track| track.output.clone());
             if let Some(notice) = &mut self.notice {
-                notice.folder = folder.filter(|_| done > 0);
+                notice.folder = folder;
             }
         }
     }
@@ -718,9 +814,8 @@ impl App {
     pub fn measure(&mut self, id: u64) {
         let Some(track) = self.track(id).cloned() else { return };
         self.measuring = Some(id);
-        let mail = self.mail.clone();
+        let (mail, cancel) = (self.mail.clone(), self.closing.clone());
         thread::spawn(move || {
-            let cancel = Cancel::default();
             let work = || -> Result<_> {
                 if let Some(path) = track.output.as_ref().filter(|path| path.is_file()) {
                     return Ok((audio::measure(path, &cancel)?, None));
@@ -758,6 +853,8 @@ impl App {
         }
         self.previewing = Cancel::default();
         self.preview = Some(Preview::Loading(id));
+        self.preview_name =
+            if track.artist.is_empty() { track.title.clone() } else { format!("{} by {}", track.title, track.artist) };
         let (mail, cancel, track) = (self.mail.clone(), self.previewing.clone(), track.clone());
         thread::spawn(move || {
             let work = || -> Result<_> {
@@ -791,7 +888,7 @@ impl App {
 
     pub fn connect(&mut self, service: Service, browser: Option<&'static str>) {
         self.signing = Cancel::default();
-        self.signing_in = Some(service);
+        self.signing_in = Some((service, browser));
         self.account_error = None;
         let (mail, cancel) = (self.mail.clone(), self.signing.clone());
         thread::spawn(move || {
@@ -821,17 +918,18 @@ impl App {
     }
 
     /// Unfinished tracks come back next time. Finished ones are in Recent.
-    fn save_queue(&self) {
+    fn save_queue(&mut self) {
         let left: Vec<&Track> = self.tracks.iter().filter(|track| track.status != Status::Done).collect();
-        if let Ok(json) = serde_json::to_vec(&left) {
-            let _ = std::fs::write(tools::home().join("queue.json"), json);
-        }
+        let result = write_whole(&queue_file(), &serde_json::to_vec(&left).unwrap_or_default());
+        self.report(result);
     }
     fn restore_queue(&mut self) {
-        let left: Vec<Track> = std::fs::read(tools::home().join("queue.json"))
-            .ok()
-            .and_then(|json| serde_json::from_slice(&json).ok())
-            .unwrap_or_default();
+        let Ok(json) = std::fs::read(queue_file()) else { return };
+        let Ok(left) = serde_json::from_slice(&json) else {
+            // Kept, since saving the next list would replace it.
+            let _ = std::fs::rename(queue_file(), queue_file().with_extension("damaged.json"));
+            return self.notify("Last time's list couldn't be read.", true);
+        };
         self.add(left);
         for track in &mut self.tracks {
             if track.pending != Pending::Nothing {
@@ -843,10 +941,24 @@ impl App {
     }
     fn stop_everything(&mut self) {
         self.stop_exporting();
-        for cancel in [&self.imports, &self.browsing, &self.comparing, &self.previewing, &self.signing] {
+        for cancel in [&self.imports, &self.browsing, &self.comparing, &self.previewing, &self.signing, &self.closing] {
             cancel.cancel();
         }
     }
+}
+/// The links in some pasted text, and whether it also has one that is no use.
+/// Text without any is something to search for, as is a bare "Mr.Brightside".
+pub fn links_in(input: &str) -> (Vec<String>, bool) {
+    let (mut links, mut unusable) = (Vec::new(), false);
+    for part in input.split_whitespace() {
+        let part = part.trim_matches(['<', '>', '"', '\'', ',']);
+        match parse_link(part) {
+            Ok(url) if part.contains('/') || provider_for(&url) != Provider::Direct => links.push(part.into()),
+            Err(_) if part.contains("://") => unusable = true,
+            _ => {}
+        }
+    }
+    (links, unusable)
 }
 /// A song can be listed twice, but only for different albums or folders.
 fn place(track: &Track) -> (String, Option<String>, Option<PathBuf>) {
@@ -857,6 +969,19 @@ impl eframe::App for App {
         visuals.panel_fill.to_normalized_gamma_f32()
     }
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        let progress = std::mem::take(&mut *lock(&self.mail.progress));
+        if !progress.is_empty() {
+            for track in self.tracks.iter_mut().filter(|track| track.status.working()) {
+                if let Some((stage, value)) = progress.get(&track.id) {
+                    track.progress = *value;
+                    track.status = match stage {
+                        Stage::Comparing => Status::Comparing,
+                        Stage::Fetching => Status::Fetching,
+                        Stage::Converting => Status::Converting,
+                    };
+                }
+            }
+        }
         while let Ok(change) = self.changes.try_recv() {
             change(self);
         }
@@ -877,8 +1002,7 @@ impl eframe::App for App {
                     track.reset();
                 }
             }
-            self.prefs.save(&prefs_file());
-            self.saved_prefs = self.prefs.clone();
+            self.save_prefs();
         }
     }
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -893,6 +1017,12 @@ impl eframe::App for App {
             thread::sleep(Duration::from_millis(20));
         }
         let _ = std::fs::remove_dir_all(tools::home().join("work"));
+        self.instance = None;
+        if let Some(program) = &self.successor
+            && let Err(error) = update::start(program)
+        {
+            eprintln!("{error}");
+        }
     }
 }
 
@@ -901,14 +1031,32 @@ pub fn reveal(path: &Path) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        let path = PathBuf::from(path.to_string_lossy().replace('/', "\\"));
         let target =
             if path.is_file() { format!("/select,\"{}\"", path.display()) } else { format!("\"{}\"", path.display()) };
         let _ = std::process::Command::new("explorer").raw_arg(target).spawn();
     }
     #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
+    let _ = std::process::Command::new("open").args(path.is_file().then_some("-R")).arg(path).spawn();
     #[cfg(target_os = "linux")]
     let _ = std::process::Command::new("xdg-open")
         .arg(if path.is_file() { path.parent().unwrap_or(path) } else { path })
         .spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn links_are_told_from_searches() {
+        let found = |input: &str| links_in(input);
+        let one = |link: &str| (vec![link.to_string()], false);
+        assert_eq!(found("hear this: https://youtu.be/dQw4w9WgXcQ"), one("https://youtu.be/dQw4w9WgXcQ"));
+        assert_eq!(found("<open.spotify.com/track/1>"), one("open.spotify.com/track/1"));
+        for search in ["Mr.Brightside", "AC/DC back in black", ""] {
+            assert_eq!(found(search), (vec![], false));
+        }
+        assert_eq!(found("ftp://example.com/a.mp3"), (vec![], true));
+        assert_eq!(found("https://user:secret@example.com/a.mp3"), (vec![], true));
+    }
 }

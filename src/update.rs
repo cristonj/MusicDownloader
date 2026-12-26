@@ -11,7 +11,7 @@ use std::{
 use serde::Deserialize;
 
 use crate::{
-    tools::{fetch_verified, make_executable},
+    tools::fetch_verified,
     util::{Cancel, Error, Result, http_get, read_json},
 };
 
@@ -20,7 +20,7 @@ const REPOSITORY: &str = "cristonj/MusicDownloader";
 const ASSET: &str = if cfg!(windows) {
     "MusicDownloader-Windows.exe"
 } else if cfg!(target_os = "macos") {
-    "MusicDownloader-Mac"
+    "MusicDownloader-Mac.zip"
 } else {
     "MusicDownloader-Linux"
 };
@@ -67,16 +67,56 @@ pub fn update_app(cancel: &Cancel) -> Result<Option<String>> {
         return Ok(None);
     }
     let (url, sha256) = release.asset(ASSET)?;
-    let new = PROGRAM.with_extension("new");
+    let installed = installed()?;
+    let new = beside(&installed, "download");
+    let blocked =
+        "The app's folder can't be changed. Move the app somewhere else, such as Applications, and open it there.";
+    fs::File::create(&new).map_err(|_| Error::other(blocked))?;
     fetch_verified(&url, &sha256, &new, cancel, &|_| {})?;
-    make_executable(&new)?;
-    replace(&new, &PROGRAM)?;
+    #[cfg(target_os = "macos")]
+    let new = unpack(&new, &installed)?;
+    #[cfg(not(target_os = "macos"))]
+    crate::tools::make_executable(&new)?;
+    replace(&new, &installed)?;
     Ok(Some(release.tag_name.trim_start_matches('v').into()))
 }
-/// A running program can't be overwritten on Windows, but it can be renamed.
+/// What an update replaces: a Mac's whole app, whose signature covers all of
+/// it, or elsewhere the program alone.
+fn installed() -> Result<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return Ok(PROGRAM.clone());
+    }
+    let app = PROGRAM.ancestors().nth(3).filter(|path| path.extension().is_some_and(|kind| kind == "app"));
+    app.map(Path::to_path_buf).ok_or_else(|| Error::other("Only the packaged app can update itself."))
+}
+#[cfg(target_os = "macos")]
+fn unpack(archive: &Path, installed: &Path) -> Result<PathBuf> {
+    let folder = beside(installed, "unpacked");
+    remove(&folder);
+    let done = Command::new("ditto").args(["-x", "-k"]).arg(archive).arg(&folder).status()?.success();
+    remove(archive);
+    let app = folder.join("MusicDownloader.app");
+    if !done || !app.join("Contents/MacOS/MusicDownloader").is_file() {
+        remove(&folder);
+        return Err(Error::other("The update could not be unpacked."));
+    }
+    Ok(app)
+}
+/// "App.exe.replaced" beside "App.exe": a name nothing else would use.
+pub fn beside(path: &Path, purpose: &str) -> PathBuf {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    path.with_file_name(format!("{name}.{purpose}"))
+}
+fn remove(path: &Path) {
+    let _ = if path.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) };
+}
 pub fn replace(new: &Path, target: &Path) -> Result<()> {
-    let old = target.with_extension("old");
-    let _ = fs::remove_file(&old);
+    if cfg!(unix) && !target.is_dir() {
+        return Ok(fs::rename(new, target)?);
+    }
+    // Windows can't overwrite a running program, but it can rename one.
+    let old = beside(target, "replaced");
+    remove(&old);
     let replacing = target.exists();
     if replacing {
         fs::rename(target, &old)?;
@@ -90,8 +130,9 @@ pub fn replace(new: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 pub fn clean_up() {
-    let _ = fs::remove_file(PROGRAM.with_extension("old"));
-    let _ = fs::remove_file(PROGRAM.with_extension("new"));
+    if let Ok(installed) = installed() {
+        ["download", "replaced", "unpacked"].iter().for_each(|purpose| remove(&beside(&installed, purpose)));
+    }
 }
 pub fn start(program: &Path) -> Result<()> {
     Command::new(program).spawn()?;

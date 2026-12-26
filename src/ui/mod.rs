@@ -9,16 +9,16 @@ use std::sync::Arc;
 
 use eframe::egui::{
     self, Align2, Button, Color32, ComboBox, Context, FontData, FontDefinitions, FontFamily, FontId, Id, Key, Label,
-    Margin, Panel, ProgressBar, Rect, Response, RichText, Role, Sense, Stroke, TextStyle, Theme, Ui, Vec2, WidgetInfo,
-    pos2,
+    Margin, Panel, ProgressBar, Rect, Response, RichText, Role, Sense, Stroke, TextStyle, Theme, ThemePreference, Ui,
+    Vec2, WidgetInfo, pos2,
     style::WidgetVisuals,
     text::{LayoutJob, TextWrapping},
     vec2,
 };
 
 use crate::{
-    app::{App, Preview, View, reveal},
-    model::{AUDIO_EXTENSIONS, BITRATES, Format, Status, Track, parse_link, vorbis_label},
+    app::{App, Preview, View, links_in, reveal},
+    model::{self, AUDIO_EXTENSIONS, BITRATES, Format, Status, Track, duration_label, vorbis_label},
 };
 
 const SMALL: f32 = 12.0;
@@ -50,7 +50,15 @@ fn fonts() -> FontDefinitions {
     }
     fonts
 }
-pub fn style(ctx: &Context) {
+pub fn set_theme(ctx: &Context, theme: model::Theme) {
+    ctx.set_theme(match theme {
+        model::Theme::System => ThemePreference::System,
+        model::Theme::Light => ThemePreference::Light,
+        model::Theme::Dark => ThemePreference::Dark,
+    });
+}
+pub fn style(ctx: &Context, theme: model::Theme) {
+    set_theme(ctx, theme);
     ctx.set_fonts(fonts());
     ctx.all_styles_mut(|style| {
         for (kind, size) in
@@ -139,7 +147,7 @@ fn shortcuts(app: &mut App, ui: &Ui) {
     let dropped: Vec<_> =
         ui.input(|input| input.raw.dropped_files.iter().map(|file| file.path().to_path_buf()).collect());
     if !dropped.is_empty() {
-        app.add_files(&dropped);
+        app.add_files(dropped);
     }
     if ui.ctx().text_edit_focused() || app.dialog.is_some() {
         return;
@@ -178,13 +186,12 @@ fn add_bar(app: &mut App, ui: &mut Ui) {
             if ui.button("Files…").on_hover_text("Add audio files from this computer to convert").clicked()
                 && let Some(files) = rfd::FileDialog::new().add_filter("Audio", &AUDIO_EXTENSIONS).pick_files()
             {
-                app.add_files(&files);
+                app.add_files(files);
             }
             let empty = app.input.trim().is_empty();
-            let links = app.input.split_whitespace().all(|part| parse_link(part).is_ok());
             let label = if empty {
                 "Paste"
-            } else if links {
+            } else if links_in(&app.input) != (Vec::new(), false) {
                 "Add"
             } else {
                 "Search"
@@ -231,6 +238,17 @@ fn notices(app: &mut App, ui: &mut Ui) {
                 if ui.add_enabled(!app.exporting(), Button::new("Restart now")).clicked() {
                     app.restart();
                 }
+            });
+        });
+    }
+    // Its details already have these controls.
+    let shown = app.view == View::Tracks && app.open.is_some() && app.open == playing(app);
+    if app.preview.is_some() && !shown {
+        Panel::bottom("playing").frame(frame).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (_, area) = ui.allocate_space(vec2((ui.available_width() * 0.4).min(320.0), 30.0));
+                line(ui, area, At::Left, &app.preview_name, FontId::proportional(BODY), ui.visuals().text_color());
+                transport(app, ui);
             });
         });
     }
@@ -336,8 +354,9 @@ fn export_options(app: &mut App, ui: &mut Ui) {
     let name =
         folder.file_name().map_or_else(|| folder.display().to_string(), |name| name.to_string_lossy().into_owned());
     ComboBox::from_id_salt("folder").icon(chevron).selected_text(name).width(150.0).truncate().show_ui(ui, |ui| {
-        ui.set_min_width(240.0);
-        ui.label(RichText::new(folder.display().to_string()).size(SMALL).weak());
+        ui.set_width(280.0);
+        let path = folder.display().to_string();
+        ui.add(Label::new(RichText::new(&path).size(SMALL).weak()).truncate()).on_hover_text(path);
         if ui.add(Button::selectable(false, "Open folder")).clicked() {
             let _ = std::fs::create_dir_all(&folder);
             reveal(&folder);
@@ -379,6 +398,14 @@ fn tick_some(ui: &mut Ui, value: &mut bool, some: bool, label: &str) -> Response
             for state in [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active] {
                 state.bg_fill = accent;
                 state.fg_stroke = Stroke::new(1.6, Color32::WHITE);
+            }
+        } else {
+            // An empty box is a field to fill in, not a greyed-out one.
+            let (field, edge) = (ui.visuals().extreme_bg_color, ui.visuals().weak_text_color());
+            let widgets = &mut ui.visuals_mut().widgets;
+            for state in [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active] {
+                state.bg_fill = field;
+                state.bg_stroke = Stroke::new(1.0, edge);
             }
         }
         ui.add(egui::Checkbox::new(value, RichText::new(label).color(ink)).indeterminate(some))
@@ -468,16 +495,45 @@ fn cross(ui: &mut Ui, label: &str) -> Response {
     let (id, area) = ui.allocate_space(Vec2::splat(26.0));
     icon(ui, area, id, label, draw_cross)
 }
+/// The track being previewed, whether or not it has started.
+fn playing(app: &App) -> Option<u64> {
+    match app.preview.as_ref()? {
+        Preview::Loading(id) => Some(*id),
+        Preview::Playing(playing) => Some(playing.id),
+    }
+}
+/// Stops the preview, and moves about in it once it plays.
+fn transport(app: &mut App, ui: &mut Ui) {
+    let stop = ui.button("Stop").clicked();
+    match &app.preview {
+        Some(Preview::Playing(playing)) => {
+            let (mut at, length) = (playing.position().as_secs_f64(), playing.length.as_secs_f64());
+            let times = format!("{} / {}", duration_label(Some(at)), duration_label(Some(length)));
+            ui.spacing_mut().slider_width = (ui.available_width() - 96.0).clamp(60.0, 400.0);
+            ui.spacing_mut().interact_size.y = 16.0;
+            let slider = egui::Slider::new(&mut at, 0.0..=length.max(0.1)).show_value(false).trailing_fill(true);
+            if ui.add(slider).changed() {
+                playing.seek(std::time::Duration::from_secs_f64(at));
+            }
+            ui.label(RichText::new(times).size(SMALL));
+        }
+        _ => busy(ui),
+    }
+    if stop {
+        app.stop_preview();
+    }
+}
 /// A cover that plays the track when pressed.
-fn cover(app: &mut App, ui: &mut Ui, area: Rect, track: &Track, hovered: bool) -> Response {
+fn cover(app: &mut App, ui: &mut Ui, area: Rect, track: &Track, able: bool, hovered: bool) -> Response {
     let (loading, playing) = match &app.preview {
         Some(Preview::Loading(id)) => (*id == track.id, false),
         Some(Preview::Playing(playing)) => (false, playing.id == track.id),
         None => (false, false),
     };
     let label = if loading || playing { "Stop" } else { "Play" };
-    let response = ui.interact(area, ui.scope_id().with(("cover", track.id)), Sense::click());
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{label} {}", track.title)));
+    let response =
+        ui.interact(area, ui.scope_id().with(("cover", track.id)), if able { Sense::click() } else { Sense::hover() });
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, able, format!("{label} {}", track.title)));
     let art = track.artwork.as_deref().and_then(|url| app.art.get(url));
     let painter = ui.painter();
     match art {
@@ -487,6 +543,9 @@ fn cover(app: &mut App, ui: &mut Ui, area: Rect, track: &Track, hovered: bool) -
         None => {
             painter.rect_filled(area, 3.0, ui.visuals().widgets.noninteractive.bg_stroke.color);
         }
+    }
+    if !able {
+        return response;
     }
     let active = loading || playing || hovered || response.has_focus();
     if active && art.is_some() {

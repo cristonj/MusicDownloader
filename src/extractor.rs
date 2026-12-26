@@ -12,7 +12,7 @@ use serde::{Deserialize, de::IgnoredAny};
 
 use crate::{
     accounts,
-    model::{MAX_TRACKS, regex},
+    model::{MAX_TRACKS, extension_for, regex},
     quality::SourceQuality,
     tools,
     util::{Cancel, Error, Kind, Result, Slots, command, lock, run},
@@ -48,7 +48,6 @@ pub struct Extracted {
     pub asr: Option<f64>,
     pub audio_channels: Option<f64>,
     pub format_id: Option<String>,
-    pub format_note: Option<String>,
     pub is_live: Option<bool>,
     pub license: Option<String>,
     pub http_headers: Option<HashMap<String, String>>,
@@ -80,7 +79,6 @@ impl Extracted {
             bitrate_kbps: self.abr.or(self.tbr).filter(|value| *value > 0.0),
             sample_rate: self.asr.map(|value| value as u32),
             channels: self.audio_channels.map(|value| value as u32),
-            original_file: self.format_id.as_deref() == Some("download"),
         }
     }
     #[cfg(test)]
@@ -279,7 +277,7 @@ fn download_with(
     let webm = info.ext.as_deref() == Some("webm");
     let video = info.vcodec.as_deref().is_some_and(|codec| codec != "none");
     Ok(Download {
-        extension: info.ext.clone().unwrap_or_else(|| "m4a".into()),
+        extension: extension_for(info.ext.as_deref().unwrap_or("m4a")),
         remux_to: (!plain || video || webm).then(|| audio_extension(codec)),
         quality: Some(info.quality()),
         path,

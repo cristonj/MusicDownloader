@@ -92,7 +92,7 @@ fn as_song(track: &mut Track) {
 }
 
 // Different performances, and altered re-uploads that keep the same length.
-const VERSIONS: [&str; 17] = [
+const VERSIONS: [&str; 20] = [
     "live",
     "remix",
     "cover",
@@ -110,7 +110,15 @@ const VERSIONS: [&str; 17] = [
     "vocal",
     "metal",
     "tribute",
+    "drumless",
+    "demo",
+    "extended",
 ];
+/// Whether an upload names a different version than the one wanted.
+fn other_version(title: &str, upload: &Extracted) -> bool {
+    let (target, found) = (words(title), words(upload.title.as_deref().unwrap_or("")));
+    VERSIONS.iter().any(|version| found.contains(*version) != target.contains(*version))
+}
 pub fn match_score(title: &str, artist: &str, duration: Option<f64>, upload: &Extracted) -> f64 {
     let upload_title = upload.title.as_deref().unwrap_or("");
     let (target, found, names) = (words(title), words(upload_title), words(artist));
@@ -193,7 +201,7 @@ pub fn resolve(input: &str, cancel: &Cancel) -> Result<Listing> {
     let provider = provider_for(&url);
     let mut listing = match provider {
         Provider::Spotify => spotify::listing(&url)?,
-        Provider::AppleMusic => apple::listing(&url)?,
+        Provider::AppleMusic => apple::listing(&url, cancel)?,
         Provider::AmazonMusic => amazon::listing(&url, cancel)?,
         Provider::Archive => archive::listing(&url)?,
         Provider::Direct => direct(&url)?,
@@ -307,7 +315,8 @@ fn discography(title: String, info: &Extracted, cancel: &Cancel) -> Result<Listi
 
 /// Finishes a track whose listing gave only an ID or only names.
 pub fn complete(mut track: Track, cancel: &Cancel) -> Track {
-    if track.pending == Pending::Match {
+    // Those still queued when a list is stopped make no request at all.
+    if track.pending == Pending::Match && !cancel.is_cancelled() {
         let refused = track.error.take();
         let found = match &track.search {
             Some(names) => find_match(names, &[], cancel),
@@ -354,26 +363,27 @@ fn upload_url(upload: &Extracted, provider: Provider) -> Option<String> {
     let link = upload.webpage_url.as_deref().or(upload.url.as_deref())?;
     SOUNDCLOUD_TRACK.find(link).map(|found| found.as_str().into())
 }
+/// A name as one word, the way a channel address runs it together.
+fn joined(name: &str) -> String {
+    let name: String = name.to_lowercase().chars().filter(|x| x.is_alphanumeric()).collect();
+    name.strip_prefix("the").filter(|rest| !rest.is_empty()).map(String::from).unwrap_or(name)
+}
+/// Topic and VEVO channels exist for every release, including covers of this
+/// song, and fans name theirs after the artist too. So a channel counts only
+/// when it is a credited artist's name and nothing more.
 fn official_channel(names: &Names, upload: &Extracted) -> &'static str {
     let channel = upload.channel().to_lowercase();
-    let credited: Vec<HashSet<String>> =
-        CREDITS.split(&names.artist).map(words).filter(|name| !name.is_empty()).collect();
-    // Topic and VEVO channels exist for every release, including covers of
-    // this song, so one counts only when it belongs to a credited artist.
-    let theirs =
-        credited.is_empty() || credited.iter().any(|name| name.iter().all(|word| channel.contains(word.as_str())));
-    if channel.ends_with(" - topic") {
-        return if theirs { "the artist's official audio channel" } else { "" };
-    }
-    if channel.ends_with("vevo") {
-        return if theirs { "the artist's VEVO channel" } else { "" };
-    }
-    let (artists, channel) = (words(&names.artist), words(&channel));
-    let shared = channel.intersection(&artists).count();
-    if credited.contains(&channel) || (!artists.is_empty() && shared >= artists.len().min(2)) {
-        return "the artist's channel";
-    }
-    ""
+    let (name, kind) = if let Some(name) = channel.strip_suffix(" - topic") {
+        (name, "the artist's official audio channel")
+    } else if let Some(name) = channel.strip_suffix("vevo") {
+        (name, "the artist's VEVO channel")
+    } else {
+        let plain = channel.trim_end_matches(" channel").trim_end_matches(" music");
+        (plain.trim_end_matches(" official").trim_start_matches("official "), "the artist's channel")
+    };
+    let name = joined(name);
+    let theirs = CREDITS.split(&names.artist).chain([names.artist.as_str()]).any(|artist| joined(artist) == name);
+    if theirs && !name.is_empty() { kind } else { "" }
 }
 fn rank<'a>(
     names: &Names,
@@ -439,7 +449,7 @@ fn describe(names: &Names, best: &Ranked, provider: Provider) -> Match {
         channel: clip(channel, 200),
         confidence,
         reason: reasons.join(" · "),
-        certain: official && confidence >= 0.8 && same_length,
+        certain: official && confidence >= 0.8 && same_length && !other_version(&names.title, best.upload),
     }
 }
 fn found(names: &Names, best: &Ranked, provider: Provider) -> Found {
@@ -473,6 +483,7 @@ pub fn find_match(names: &Names, exclude: &[String], cancel: &Cancel) -> Result<
         None
     };
     let (title, artist) = (&names.title, &names.artist);
+    cancel.check()?;
     // YouTube Music's song listings carry the released recording, where a
     // general search favours the video's own edit.
     let songs = youtube::songs(&format!("{artist} {title}"));
@@ -570,18 +581,20 @@ pub fn source_choices(names: &Names, cancel: &Cancel) -> Result<Vec<SourceChoice
 /// The best-sounding upload that is certainly this recording, when it beats the
 /// one already chosen.
 pub fn better_source(track: &Track, cancel: &Cancel) -> Option<SourceChoice> {
-    let choices = source_choices(track.search.as_ref()?, cancel).ok()?;
-    let scores = parallel(&choices, 3, |_, choice| {
-        let current = track.source_url.as_ref() == Some(&choice.url);
-        let spectrum =
-            (current || choice.matched.certain).then(|| sample_stream(&choice.stream, cancel).ok()).flatten()?;
-        Some((score(&choice.quality, spectrum), current))
-    });
-    let current = scores.iter().flatten().find(|(_, current)| *current).map_or(0.0, |(score, _)| *score);
+    let used = track.source_url.as_deref()?;
+    let mut choices = source_choices(track.search.as_ref()?, cancel).ok()?;
+    choices.retain(|choice| choice.matched.certain && choice.url != used);
+    if choices.is_empty() {
+        return None;
+    }
+    let hear = |stream: &Extracted| Some(score(&stream.quality(), sample_stream(stream, cancel).ok()?));
+    // Without knowing how the chosen one sounds, nothing can beat it.
+    let current = hear(extract(used, false, cancel).ok()?.as_ref())?;
+    let scores = parallel(&choices, 3, |_, choice| hear(&choice.stream));
     let best = choices.into_iter().zip(scores).filter_map(|(choice, score)| Some((choice, score?)));
-    let (choice, (score, used)) = best.max_by(|a, b| a.1.0.total_cmp(&b.1.0))?;
+    let (choice, score) = best.max_by(|a, b| a.1.total_cmp(&b.1))?;
     // A hair's difference isn't worth leaving the closest match for.
-    (!used && score > current + 3.0).then_some(choice)
+    (score > current + 3.0).then_some(choice)
 }
 
 /// Search results that can be downloaded as they are.
@@ -611,6 +624,33 @@ mod tests {
     }
     fn names(title: &str, artist: &str, duration: f64) -> Names {
         Names { title: title.into(), artist: artist.into(), duration: Some(duration), origin: Provider::Spotify }
+    }
+    #[test]
+    fn only_the_artists_own_channel_is_official() {
+        let official = |artist: &str, channel: &str| {
+            let names =
+                Names { title: "Song".into(), artist: artist.into(), duration: None, origin: Provider::Spotify };
+            let upload = Extracted { channel: Some(channel.into()), ..Extracted::default() };
+            !official_channel(&names, &upload).is_empty()
+        };
+        for (artist, channel) in [
+            ("Taylor Swift", "TaylorSwiftVEVO"),
+            ("The Beatles", "Beatles - Topic"),
+            ("Tyler, The Creator", "Tyler, The Creator"),
+            ("Drake feat. Sia", "Sia Official"),
+            ("Simon & Garfunkel", "Simon & Garfunkel - Topic"),
+        ] {
+            assert!(official(artist, channel), "{channel}");
+        }
+        for (artist, channel) in [
+            ("Drake", "Drake Lyrics"),
+            ("Queen", "Queen Tribute Band"),
+            ("Sia", "Fantasia - Topic"),
+            ("", "Party Tyme - Topic"),
+            ("", " - Topic"),
+        ] {
+            assert!(!official(artist, channel), "{channel}");
+        }
     }
     #[test]
     fn upload_titles_read_as_song_names() {

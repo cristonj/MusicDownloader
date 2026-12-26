@@ -1,17 +1,17 @@
 //! The download list, and everything known about one track in it.
-use std::time::Duration;
+use std::collections::HashSet;
 
 use eframe::egui::{
-    self, Button, CentralPanel, FontId, Grid, Key, Label, Layout, Panel, Rect, RichText, Role, ScrollArea, Sense,
-    Slider, Ui, UiBuilder, WidgetInfo, pos2, vec2,
+    self, Button, CentralPanel, FontId, Grid, Key, Label, Layout, Panel, Rect, RichText, Role, ScrollArea, Sense, Ui,
+    UiBuilder, WidgetInfo, pos2, vec2,
 };
 
 use super::{
-    ART, At, BODY, ROW, SMALL, bold, busy, cover, cross, draw_cross, icon, line, row_width, tick, tick_some,
-    title_lines,
+    ART, At, BODY, ROW, SMALL, bold, busy, cover, cross, draw_cross, icon, line, playing, row_width, tick, tick_some,
+    title_lines, transport,
 };
 use crate::{
-    app::{App, Preview, Range, Sources, reveal},
+    app::{App, Range, Sources, reveal},
     catalog::SourceChoice,
     model::{Status, Track, duration_label},
     quality::{Measurement, khz, score, verdict},
@@ -26,6 +26,11 @@ enum Act {
 pub fn show(app: &mut App, ui: &mut Ui) {
     if let Some(id) = app.open {
         match app.tracks.iter().find(|track| track.id == id).cloned() {
+            // Side by side only where both are readable.
+            Some(track) if ui.available_width() < 760.0 => {
+                CentralPanel::default().frame(super::bar(ui)).show(ui, |ui| details(app, ui, &track));
+                return;
+            }
             Some(track) => {
                 Panel::right("details")
                     .resizable(true)
@@ -56,18 +61,24 @@ fn empty(ui: &mut Ui) {
 }
 fn header(app: &mut App, ui: &mut Ui) {
     ui.horizontal(|ui| {
-        let total = app.tracks.len();
-        let chosen = app.tracks.iter().filter(|track| track.selected).count();
+        // What is saved already takes no part in choosing what to download.
+        let left = || app.tracks.iter().filter(|track| track.status != Status::Done);
+        let (total, chosen) = (left().count(), left().filter(|track| track.selected).count());
+        let done = app.tracks.len() - total;
+        let seconds: f64 = left().filter(|track| track.selected).filter_map(|track| track.duration).sum();
         let mut all = total > 0 && chosen == total;
         ui.add_space(8.0);
-        if tick_some(ui, &mut all, chosen > 0 && chosen < total, "").clicked() {
+        let some = chosen > 0 && chosen < total;
+        if ui.add_enabled_ui(total > 0, |ui| tick_some(ui, &mut all, some, "")).inner.clicked() {
             app.tracks.iter_mut().for_each(|track| track.selected = all);
         }
-        let seconds: f64 = app.tracks.iter().filter(|track| track.selected).filter_map(|track| track.duration).sum();
         let tracks = format!("{total} track{}", if total == 1 { "" } else { "s" });
         let count = if chosen == total { tracks } else { format!("{chosen} of {tracks} selected") };
         let length = if seconds > 0.0 { format!(", {}", duration_label(Some(seconds))) } else { String::new() };
-        ui.label(format!("{count}{length}"));
+        ui.label(if total > 0 { format!("{count}{length}") } else { "All saved".into() });
+        if done > 0 && total > 0 {
+            ui.weak(format!("{done} saved"));
+        }
 
         let finding = app.tracks.iter().filter(|track| track.status == Status::Matching).count();
         if app.opening > 0 || finding > 0 {
@@ -79,29 +90,34 @@ fn header(app: &mut App, ui: &mut Ui) {
         }
         ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
-                .add_enabled(total > 0, Button::new("Clear"))
+                .add_enabled(!app.tracks.is_empty(), Button::new("Clear"))
                 .on_hover_text("Empty the list. Saved files stay.")
                 .clicked()
             {
                 app.clear();
             }
-            let done = app.tracks.iter().filter(|track| track.status == Status::Done).count();
-            if done > 0 && done < total && ui.button("Clear saved").clicked() {
+            if done > 0 && total > 0 && ui.button("Clear saved").clicked() {
                 app.tracks.retain(|track| track.status != Status::Done);
             }
             let failed: Vec<u64> =
                 app.tracks.iter().filter(|track| track.status == Status::Error).map(|track| track.id).collect();
             if !failed.is_empty() && ui.button(format!("Retry {} failed", failed.len())).clicked() {
-                failed.into_iter().for_each(|id| retry(app, id));
+                retry(app, &failed);
             }
         });
     });
 }
-fn retry(app: &mut App, id: u64) {
-    match app.track(id).map(|track| track.playable()) {
-        Some(true) => app.export(&[id]),
-        Some(false) => app.retry_match(id),
-        None => {}
+fn retry(app: &mut App, ids: &[u64]) {
+    let ids: HashSet<u64> = ids.iter().copied().collect();
+    let failed = app.tracks.iter().filter(|track| ids.contains(&track.id));
+    let (found, unfound): (Vec<&Track>, Vec<&Track>) = failed.partition(|track| track.playable());
+    let ids = |tracks: Vec<&Track>| tracks.into_iter().map(|track| track.id).collect::<Vec<_>>();
+    let (found, unfound) = (ids(found), ids(unfound));
+    if !unfound.is_empty() {
+        app.retry_matches(&unfound);
+    }
+    if !found.is_empty() {
+        app.export(&found);
     }
 }
 fn list(app: &mut App, ui: &mut Ui) {
@@ -118,7 +134,7 @@ fn list(app: &mut App, ui: &mut Ui) {
     match act {
         Some(Act::Open(id)) => app.open = (app.open != Some(id)).then_some(id),
         Some(Act::Remove(id)) => app.remove(id),
-        Some(Act::Retry(id)) => retry(app, id),
+        Some(Act::Retry(id)) => retry(app, &[id]),
         Some(Act::Play(id)) => {
             if let Some(track) = app.track(id).cloned() {
                 app.toggle_preview(&track);
@@ -152,19 +168,18 @@ fn row(app: &mut App, ui: &mut Ui, width: f32, track: &mut Track, act: &mut Opti
     let square =
         |left: f32, size: f32| Rect::from_center_size(pos2(left + size / 2.0, area.center().y), vec2(size, size));
 
-    let check = ui.scope_builder(
-        UiBuilder::new()
+    if track.status != Status::Done {
+        let place = UiBuilder::new()
             .id_salt(("check", track.id))
             .max_rect(column(area.left() + 8.0, 28.0))
-            .layout(Layout::left_to_right(egui::Align::Center)),
-        |ui| tick(ui, &mut track.selected, ""),
-    );
-    check
-        .inner
-        .widget_info(|| WidgetInfo::selected(Role::CheckBox, true, track.selected, format!("Include {}", track.title)));
+            .layout(Layout::left_to_right(egui::Align::Center));
+        let check = ui.scope_builder(place, |ui| tick(ui, &mut track.selected, "")).inner;
+        let label = format!("Include {}", track.title);
+        check.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, track.selected, &label));
+    }
     let playable = track.playable() && track.status != Status::Matching;
     let art = square(area.left() + 42.0, ART);
-    if cover(app, ui, art, track, hovered && playable).clicked() && playable {
+    if cover(app, ui, art, track, playable, hovered).clicked() && playable {
         *act = Some(Act::Play(track.id));
     }
 
@@ -312,26 +327,9 @@ fn section(ui: &mut Ui, title: &str) {
 }
 fn player(app: &mut App, ui: &mut Ui, track: &Track) {
     ui.horizontal(|ui| {
-        let toggle = match &app.preview {
-            Some(Preview::Loading(id)) if *id == track.id => {
-                let stop = ui.button("Stop").clicked();
-                busy(ui);
-                stop
-            }
-            Some(Preview::Playing(playing)) if playing.id == track.id => {
-                let stop = ui.button("Stop").clicked();
-                let (mut at, length) = (playing.position().as_secs_f64(), playing.length.as_secs_f64());
-                let times = format!("{} / {}", duration_label(Some(at)), duration_label(Some(length)));
-                ui.spacing_mut().slider_width = (ui.available_width() - 96.0).max(60.0);
-                if ui.add(Slider::new(&mut at, 0.0..=length.max(0.1)).show_value(false)).changed() {
-                    playing.seek(Duration::from_secs_f64(at));
-                }
-                ui.label(RichText::new(times).size(SMALL));
-                stop
-            }
-            _ => ui.button("Play").clicked(),
-        };
-        if toggle {
+        if playing(app) == Some(track.id) {
+            transport(app, ui);
+        } else if ui.button("Play").clicked() {
             app.toggle_preview(track);
         }
     });
@@ -447,7 +445,7 @@ fn others(app: &mut App, ui: &mut Ui, track: &Track) {
             };
             let best = choices
                 .iter()
-                .filter(|(choice, _)| measured && choice.matched.certain)
+                .filter(|(choice, range)| measured && choice.matched.certain && matches!(range, Range::Known(_)))
                 .max_by(|a, b| grade(&a.1, &a.0).total_cmp(&grade(&b.1, &b.0)))
                 .map(|(choice, _)| choice.url.clone());
             for (choice, range) in choices {

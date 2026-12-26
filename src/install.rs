@@ -21,7 +21,7 @@ mod windows_user {
 
     use crate::{
         tools,
-        update::{PROGRAM, VERSION, replace},
+        update::{PROGRAM, VERSION, beside, replace},
         util::{Error, Result},
     };
 
@@ -44,7 +44,7 @@ mod windows_user {
     pub fn install(desktop: bool) -> Result<PathBuf> {
         let target = program();
         fs::create_dir_all(target.parent().unwrap_or(&target))?;
-        let new = target.with_extension("new");
+        let new = beside(&target, "download");
         fs::copy(&*PROGRAM, &new)?;
         // An older installed copy may be open right now.
         replace(&new, &target)?;
@@ -82,6 +82,11 @@ mod windows_user {
         }
     }
     pub fn uninstall() {
+        let say = |text: &str| rfd::MessageDialog::new().set_title(NAME).set_description(text).show();
+        let Some(instance) = crate::instance::hold() else {
+            say("Close MusicDownloader first, then remove it again.");
+            return;
+        };
         let answer = rfd::MessageDialog::new()
             .set_title(NAME)
             .set_description(
@@ -96,12 +101,17 @@ mod windows_user {
             let _ = fs::remove_file(path);
         }
         let _ = CURRENT_USER.remove_tree(UNINSTALL);
-        let _ = fs::remove_dir_all(tools::home());
+        drop(instance);
+        tools::remove_all();
         if let (false, Some(folder)) = (installable(), program().parent()) {
             use std::os::windows::process::CommandExt;
             // A program can't delete itself; this waits for it to close first.
+            // Without /s, the folder stays if anything else was put in it.
+            let (program, folder) = (program().display().to_string(), folder.display());
             let _ = Command::new("cmd")
-                .raw_arg(format!("/d /c ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{}\"", folder.display()))
+                .raw_arg(format!(
+                    "/d /c ping -n 3 127.0.0.1 >nul & del /q \"{program}\" \"{program}.replaced\" & rmdir \"{folder}\""
+                ))
                 .creation_flags(0x0800_0000)
                 .spawn();
         }

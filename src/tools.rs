@@ -6,7 +6,7 @@ use std::{
     fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{LazyLock, Mutex},
     time::{Duration, SystemTime},
 };
 
@@ -17,7 +17,7 @@ use zip::ZipArchive;
 
 use crate::{
     update::latest_release,
-    util::{Cancel, Error, Result, http_get, lock, save_body},
+    util::{Cancel, Error, Result, http_get, lock, save_body, write_whole},
 };
 
 pub fn home() -> PathBuf {
@@ -29,12 +29,28 @@ pub fn home() -> PathBuf {
 }
 pub fn folder(name: &str) -> PathBuf {
     let path = home().join(name);
-    let _ = fs::create_dir_all(&path);
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    // Sessions are kept in here.
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    let _ = builder.create(&path);
     path
 }
 /// Scratch space for one job, removed when dropped.
 pub fn work_folder() -> Result<tempfile::TempDir> {
     Ok(tempfile::Builder::new().prefix("job-").tempdir_in(folder("work"))?)
+}
+/// Removes everything the app keeps, and nothing it didn't put there.
+#[cfg(windows)]
+pub fn remove_all() {
+    for name in ["cache", "sign-in", "tools", "work"] {
+        let _ = fs::remove_dir_all(home().join(name));
+    }
+    for name in ["accounts.json", "queue.json", "recent.jsonl", "settings.json", "running.json", "lock"] {
+        let _ = fs::remove_file(home().join(name));
+    }
+    let _ = fs::remove_dir(home());
 }
 /// Files a crash or a kill left behind, and versions replaced last time.
 pub fn clean_up() {
@@ -152,18 +168,18 @@ struct Installed {
     file: String,
     size: u64,
 }
-fn installed() -> BTreeMap<String, Installed> {
-    fs::read(home().join("tools/installed.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+type AllInstalled = BTreeMap<String, Installed>;
+static INSTALLED: LazyLock<Mutex<AllInstalled>> = LazyLock::new(|| {
+    let bytes = fs::read(home().join("tools/installed.json")).unwrap_or_default();
+    Mutex::new(serde_json::from_slice(&bytes).unwrap_or_default())
+});
+fn installed() -> AllInstalled {
+    lock(&INSTALLED).clone()
 }
 fn record(name: &str, tool: Installed) -> Result<()> {
-    let mut all = installed();
+    let mut all = lock(&INSTALLED);
     all.insert(name.into(), tool);
-    let path = folder("tools").join("installed.json");
-    fs::write(path.with_extension("part"), serde_json::to_vec_pretty(&all).unwrap_or_default())?;
-    Ok(fs::rename(path.with_extension("part"), path)?)
+    write_whole(&folder("tools").join("installed.json"), &serde_json::to_vec_pretty(&*all).unwrap_or_default())
 }
 fn present(name: &str, at_least: &str) -> bool {
     installed().get(name).is_some_and(|tool| {
@@ -288,7 +304,7 @@ pub fn make_executable(_path: &Path) -> Result<()> {
 }
 /// Downloads to `path`, keeping it only if it is exactly the expected file.
 pub fn fetch_verified(url: &str, sha256: &str, path: &Path, cancel: &Cancel, progress: &impl Fn(f32)) -> Result<()> {
-    let response = http_get(url, &[], None)?;
+    let response = http_get(url, &[("Accept-Encoding", "identity")], None)?;
     if !response.status().is_success() {
         return Err(Error::retry(format!("The download server answered {}.", response.status().as_u16())));
     }

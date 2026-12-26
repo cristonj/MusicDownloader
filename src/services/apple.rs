@@ -8,7 +8,7 @@ use url::Url;
 use super::Listing;
 use crate::{
     model::{MAX_TRACKS, Provider, Track, artwork_url, regex},
-    util::{Body, Error, Result, clip, encode, http_get, read_json, read_text},
+    util::{Body, Cancel, Error, Result, clip, encode, http_get, read_json, read_text},
 };
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -60,9 +60,10 @@ fn get(url: &str) -> Result<Body> {
         Err(Error::other("Apple Music could not open this link. Check that it is public."))
     }
 }
-fn lookup(ids: &[String], country: &str, songs: bool) -> Result<Vec<Item>> {
+fn lookup(ids: &[String], country: &str, songs: bool, cancel: &Cancel) -> Result<Vec<Item>> {
     let mut results = Vec::new();
     for batch in ids.chunks(100) {
+        cancel.check()?;
         let entity = if songs { "&entity=song" } else { "" };
         let url = format!("https://itunes.apple.com/lookup?id={}&country={country}&limit=200{entity}", batch.join(","));
         let answer: Answer = read_json(get(&url)?)
@@ -77,7 +78,7 @@ pub fn search(query: &str, limit: usize) -> Result<Vec<Track>> {
     Ok(answer.results.iter().filter(|item| item.is_song()).map(Item::track).collect())
 }
 /// Apple's published chart feed names songs; the catalogue has their lengths.
-pub fn chart(limit: usize) -> Result<Listing> {
+pub fn chart(limit: usize, cancel: &Cancel) -> Result<Listing> {
     let feed: Value = read_json(get(&format!(
         "https://rss.marketingtools.apple.com/api/v2/us/music/most-played/{limit}/songs.json"
     ))?)
@@ -85,11 +86,11 @@ pub fn chart(limit: usize) -> Result<Listing> {
     let songs = feed["feed"]["results"].as_array().map(Vec::as_slice).unwrap_or_default();
     let ids: Vec<String> = songs.iter().filter_map(|song| Some(song["id"].as_str()?.into())).collect();
     let mut known: HashMap<u64, Item> =
-        lookup(&ids, "us", false)?.into_iter().filter_map(|item| Some((item.track_id?, item))).collect();
+        lookup(&ids, "us", false, cancel)?.into_iter().filter_map(|item| Some((item.track_id?, item))).collect();
     let tracks = ids.iter().filter_map(|id| Some(known.remove(&id.parse().ok()?)?.track())).collect();
     Ok(Listing::new("Most played", tracks))
 }
-pub fn listing(url: &Url) -> Result<Listing> {
+pub fn listing(url: &Url, cancel: &Cancel) -> Result<Listing> {
     let path = PATH.captures(url.path()).ok_or_else(wrong_link)?;
     let country = path.get(1).map_or("us", |found| found.as_str());
     let (kind, id) = (&path[2], &path[3]);
@@ -99,20 +100,20 @@ pub fn listing(url: &Url) -> Result<Listing> {
         if !id.starts_with("pl.") {
             return Err(Error::other("Use a full Apple Music playlist link."));
         }
-        return playlist(&read_text(get(url.as_str())?)?, country);
+        return playlist(&read_text(get(url.as_str())?)?, country, cancel);
     }
     let wanted = song.clone().unwrap_or_else(|| id.into());
     if !numeric(&wanted) {
         return Err(wrong_link());
     }
     if kind == "song" || song.is_some() {
-        let found = lookup(&[wanted], country, false)?
+        let found = lookup(&[wanted], country, false, cancel)?
             .into_iter()
             .find(Item::is_song)
             .ok_or_else(|| Error::other("Apple Music has no public details for this song. Try its album link."))?;
         return Ok(Listing::new(found.track_name.clone().unwrap_or_default(), vec![found.track()]));
     }
-    album(&lookup(&[wanted], country, true)?)
+    album(&lookup(&[wanted], country, true, cancel)?)
 }
 fn album(items: &[Item]) -> Result<Listing> {
     let tracks: Vec<Track> = items.iter().filter(|item| item.is_song()).map(Item::track).collect();
@@ -127,7 +128,7 @@ fn album(items: &[Item]) -> Result<Listing> {
 }
 /// Playlists aren't in the catalogue, but their public page lists each song
 /// without its artist. The catalogue supplies that from the song's ID.
-fn playlist(html: &str, country: &str) -> Result<Listing> {
+fn playlist(html: &str, country: &str, cancel: &Cancel) -> Result<Listing> {
     let list = LINKED
         .captures_iter(html)
         .filter_map(|found| serde_json::from_str::<Value>(&found[1]).ok())
@@ -138,7 +139,7 @@ fn playlist(html: &str, country: &str) -> Result<Listing> {
     let mut ids: Vec<String> = entries.iter().filter_map(|entry| id(entry)).collect();
     ids.sort_unstable();
     ids.dedup();
-    let catalogue: HashMap<String, Item> = lookup(&ids, country, false)?
+    let catalogue: HashMap<String, Item> = lookup(&ids, country, false, cancel)?
         .into_iter()
         .filter(Item::is_song)
         .filter_map(|item| Some((item.track_id?.to_string(), item)))

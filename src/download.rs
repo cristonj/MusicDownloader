@@ -1,6 +1,7 @@
 //! Gets a track's audio, converts it, and saves it where the listener asked.
 use std::{
     fs::{self, OpenOptions},
+    io::Write,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -75,7 +76,7 @@ pub fn fetch(track: &Track, folder: &Path, cancel: &Cancel, progress: impl Fn(f3
     Err(failure)
 }
 fn direct(url: &str, extension: &str, folder: &Path, cancel: &Cancel, progress: &impl Fn(f32)) -> Result<Download> {
-    let response = http_get(url, &[], None)?;
+    let response = http_get(url, &[("Accept-Encoding", "identity")], None)?;
     let status = response.status();
     if !status.is_success() {
         let message = format!("The link answered {}. It may have expired or need a sign-in.", status.as_u16());
@@ -100,7 +101,6 @@ fn direct(url: &str, extension: &str, folder: &Path, cancel: &Cancel, progress: 
 
 pub struct Exported {
     pub path: PathBuf,
-    pub extension: String,
     pub quality: Option<SourceQuality>,
     pub measurement: Option<Measurement>,
     pub warning: Option<String>,
@@ -160,11 +160,13 @@ pub fn export(
     let path = save(&done.path, &folder, &output_name(track, prefs.naming, &extension), track.file.is_some())?;
     if let Some(lyrics) = &lyrics {
         // Players look for them beside the song, under its name.
-        let _ = fs::write(path.with_extension("lrc"), lyrics);
+        // One that is already there isn't this app's to replace.
+        if let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(path.with_extension("lrc")) {
+            let _ = file.write_all(lyrics.as_bytes());
+        }
     }
     Ok(Exported {
         path,
-        extension,
         quality: file.quality,
         warning: length_warning(track.duration, done.measurement.as_ref().and_then(|value| value.duration)),
         measurement: done.measurement,

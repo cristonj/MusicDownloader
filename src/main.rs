@@ -10,6 +10,7 @@ mod download;
 mod extractor;
 mod feed;
 mod install;
+mod instance;
 mod model;
 mod player;
 mod quality;
@@ -32,6 +33,11 @@ fn main() -> eframe::Result {
         Some("--self-test") => std::process::exit(self_test()),
         _ => {}
     }
+    let inputs: Vec<String> = std::env::args().skip(1).collect();
+    let Some(instance) = instance::start(&inputs) else { return Ok(()) };
+    // Nothing else uses these folders yet.
+    tools::clean_up();
+    update::clean_up();
     let viewport = egui::ViewportBuilder::default()
         .with_title("MusicDownloader")
         .with_inner_size([1000.0, 700.0])
@@ -41,7 +47,7 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "MusicDownloader",
         options,
-        Box::new(|cc| Ok(Box::new(app::App::new(&cc.egui_ctx, std::env::args().skip(1).collect())))),
+        Box::new(|cc| Ok(Box::new(app::App::new(&cc.egui_ctx, instance, inputs)))),
     )
 }
 

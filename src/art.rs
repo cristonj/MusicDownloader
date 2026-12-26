@@ -1,6 +1,8 @@
 //! Cover art, fetched as rows come into view and kept only at row size.
 use std::{
     collections::HashMap,
+    fs,
+    io::Cursor,
     path::Path,
     sync::{Arc, Condvar, Mutex},
     thread,
@@ -108,10 +110,25 @@ fn large(url: &str) -> String {
 }
 /// Saves a square cover to put inside a music file.
 pub fn save_cover(url: &str, path: &Path) -> Option<()> {
-    let image = fetch(&large(url)).or_else(|| fetch(url))?;
-    let side = image.width().min(image.height());
-    let square = image.crop_imm((image.width() - side) / 2, (image.height() - side) / 2, side, side);
-    square.to_rgb8().save_with_format(path, ImageFormat::Jpeg).ok()
+    // An album's songs share one, and are saved soon after each other.
+    static RECENT: Mutex<Vec<(String, Arc<Vec<u8>>)>> = Mutex::new(Vec::new());
+    let known = lock(&RECENT).iter().find(|(known, _)| known == url).map(|(_, bytes)| bytes.clone());
+    let bytes = match known {
+        Some(bytes) => bytes,
+        None => {
+            let image = fetch(&large(url)).or_else(|| fetch(url))?;
+            let side = image.width().min(image.height());
+            let square = image.crop_imm((image.width() - side) / 2, (image.height() - side) / 2, side, side);
+            let mut bytes = Cursor::new(Vec::new());
+            square.to_rgb8().write_to(&mut bytes, ImageFormat::Jpeg).ok()?;
+            let bytes = Arc::new(bytes.into_inner());
+            let mut recent = lock(&RECENT);
+            recent.truncate(7);
+            recent.insert(0, (url.into(), bytes.clone()));
+            bytes
+        }
+    };
+    fs::write(path, &*bytes).ok()
 }
 fn load(url: &str) -> Option<ColorImage> {
     let image = fetch(url)?.resize_to_fill(SIZE, SIZE, FilterType::Triangle);

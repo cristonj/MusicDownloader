@@ -139,13 +139,13 @@ impl Commands {
     }
 }
 
-/// The sign-in window's profile: separate from the listener's own browsing, and
-/// opened by nothing but this app.
-fn sign_in_profile() -> PathBuf {
-    tools::home().join("sign-in")
+/// A sign-in window's profile: separate from the listener's own browsing and
+/// from other services, and opened by nothing but this app.
+fn sign_in_profile(service: &str) -> PathBuf {
+    tools::home().join("sign-in").join(service)
 }
-pub fn open_sign_in(url: &str, cancel: &Cancel) -> Result<()> {
-    let profile = sign_in_profile();
+pub fn open_sign_in(service: &str, url: &str, cancel: &Cancel) -> Result<()> {
+    let profile = sign_in_profile(service);
     fs::create_dir_all(&profile)?;
     // An ordinary window with no remote control attached. Only this app's
     // later, separate read of its own profile uses the debugging interface.
@@ -166,8 +166,19 @@ pub fn open_sign_in(url: &str, cancel: &Cancel) -> Result<()> {
         }
     }
 }
-pub fn forget_sign_in() {
-    let _ = fs::remove_dir_all(sign_in_profile());
+pub fn forget_sign_in(service: &str) -> Result<()> {
+    let profile = sign_in_profile(service);
+    // The browser can hold its files for a moment after it closes.
+    for _ in 0..10 {
+        if !profile.exists() || fs::remove_dir_all(&profile).is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Err(Error::other(format!(
+        "Some sign-in files are still in use. Restart the app, then delete {}.",
+        profile.display()
+    )))
 }
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -180,8 +191,8 @@ pub struct Cookie {
     pub http_only: bool,
     pub secure: bool,
 }
-pub fn saved_cookies(cancel: &Cancel) -> Result<Vec<Cookie>> {
-    cookies_in(&sign_in_profile(), cancel)
+pub fn saved_cookies(service: &str, cancel: &Cancel) -> Result<Vec<Cookie>> {
+    cookies_in(&sign_in_profile(service), cancel)
 }
 fn cookies_in(profile: &Path, cancel: &Cancel) -> Result<Vec<Cookie>> {
     let browser = Headless::start(profile, cancel)?;

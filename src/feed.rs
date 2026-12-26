@@ -49,7 +49,7 @@ fn chart(provider: Provider, limit: usize, cancel: &Cancel) -> Result<Feed> {
     const YOUTUBE: &str = "https://www.youtube.com/playlist?list=PL4fGSI1pDJn6puJdseH2Rt9sMvt9E2M4i";
     let listing = match provider {
         Provider::Archive => Listing::new("Live shows and netlabels", archive::search("", limit)?),
-        Provider::AppleMusic => apple::chart(limit)?,
+        Provider::AppleMusic => apple::chart(limit, cancel)?,
         Provider::SoundCloud => soundcloud::discover(soundcloud::TRENDING, limit)?,
         _ => resolve(YOUTUBE, cancel)?,
     };

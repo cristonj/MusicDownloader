@@ -53,6 +53,8 @@ jobs:
         shell: bash
       # A Mac opens a program from Finder only inside an app folder.
       - if: runner.os == 'macOS'
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
           app=MusicDownloader.app/Contents
           mkdir -p $app/MacOS
@@ -62,9 +64,11 @@ jobs:
           plutil -insert CFBundleIdentifier -string com.cristonj.musicdownloader $app/Info.plist
           plutil -insert CFBundleName -string MusicDownloader $app/Info.plist
           plutil -insert CFBundlePackageType -string APPL $app/Info.plist
+          plutil -insert CFBundleShortVersionString -string "${TAG#v}" $app/Info.plist
           plutil -insert NSHighResolutionCapable -bool true $app/Info.plist
           codesign --force --deep --sign - MusicDownloader.app
           ditto -c -k --keepParent MusicDownloader.app MusicDownloader-Mac.zip
+          rm ${{ matrix.file }}
       # Downloads lose the permission to run; an archive keeps it.
       - if: runner.os == 'Linux'
         run: chmod +x ${{ matrix.file }} && tar czf MusicDownloader-Linux.tar.gz ${{ matrix.file }}

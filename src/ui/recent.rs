@@ -33,13 +33,23 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             let find = egui::TextEdit::singleline(&mut app.recent.find).hint_text("Find by song, artist, or playlist");
             ui.add_sized([320.0, 30.0], find.margin(egui::Margin::symmetric(8, 6)));
             ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Clear list").on_hover_text("Forget this list. The files stay.").clicked() {
-                    app.recent.forget(None);
+                if !app.recent.clearing {
+                    app.recent.clearing =
+                        ui.button("Clear list").on_hover_text("Forget this list. The files stay.").clicked();
+                    return;
                 }
+                if ui.button("Keep it").clicked() {
+                    app.recent.clearing = false;
+                }
+                if ui.button("Forget all").clicked() {
+                    let result = app.recent.forget(None);
+                    app.report(result);
+                }
+                ui.weak("The files stay.");
             });
         });
         ui.separator();
-        let rows = app.recent.rows().to_vec();
+        let rows = app.recent.take_rows();
         if rows.is_empty() {
             ui.weak("Nothing matches.");
         }
@@ -59,27 +69,28 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 }
             }
         });
+        app.recent.put_rows(rows);
         match act {
             Some(Act::Toggle(index)) => app.recent.toggle(index),
             Some(Act::Play(index)) => {
-                let track = app.recent.saved[index].track.clone();
+                let track = app.recent.saved[index].playing();
                 app.toggle_preview(&track);
             }
             Some(Act::Show(index)) => reveal(app.recent.saved[index].path()),
             Some(Act::Again(index)) => {
                 if let Some(track) = app.recent.saved[index].again() {
-                    let id = track.id;
-                    app.add(vec![track]);
-                    app.export(&[id]);
-                    app.view = crate::app::View::Tracks;
+                    app.download_again(track);
                 }
             }
             Some(Act::Check(index)) => {
-                if let Some(link) = app.recent.saved[index].track.collection_url.clone() {
+                if let Some(link) = app.recent.saved[index].track().collection_url.clone() {
                     app.check_playlist(link);
                 }
             }
-            Some(Act::Forget(index)) => app.recent.forget(Some(index)),
+            Some(Act::Forget(index)) => {
+                let result = app.recent.forget(Some(index));
+                app.report(result);
+            }
             None => {}
         }
     });
@@ -100,8 +111,8 @@ fn action_before(ui: &mut Ui, area: Rect, back: f32, label: &str) -> bool {
 }
 fn group(app: &mut App, ui: &mut Ui, area: Rect, newest: usize, count: usize, open: bool, act: &mut Option<Act>) {
     let saved = &mut app.recent.saved[newest];
-    let name = saved.track.collection.clone().unwrap_or_default();
-    let ui = &mut ui.new_child(UiBuilder::new().id_salt(("group", saved.track.id)).max_rect(area));
+    let name = saved.track().collection.clone().unwrap_or_default();
+    let ui = &mut ui.new_child(UiBuilder::new().id_salt(("group", saved.track().id)).max_rect(area));
     let response = ui.interact(area, ui.scope_id().with("row"), Sense::click());
     response.widget_info(|| WidgetInfo::selected(Role::Button, true, open, &name));
     if ui.rect_contains_pointer(area) || response.has_focus() {
@@ -117,14 +128,14 @@ fn group(app: &mut App, ui: &mut Ui, area: Rect, newest: usize, count: usize, op
     let points = points.map(|offset| middle + offset).to_vec();
     ui.painter().add(egui::Shape::line(points, Stroke::new(1.4, ui.visuals().text_color())));
     let art = Rect::from_min_size(pos2(area.left() + 32.0, area.center().y - ART / 2.0), vec2(ART, ART));
-    match saved.track.artwork.as_deref().and_then(|url| app.art.get(url)) {
+    match saved.track().artwork.as_deref().and_then(|url| app.art.get(url)) {
         Some(texture) => egui::Image::new((texture, art.size())).corner_radius(3.0).paint_at(ui, art),
         None => _ = ui.painter().rect_filled(art, 3.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
     }
     if saved.found() && action(ui, area, "Show in folder") {
         *act = Some(Act::Show(newest));
     }
-    if saved.track.collection_url.is_some() && action_before(ui, area, 120.0, "Check for new") {
+    if saved.track().collection_url.is_some() && action_before(ui, area, 120.0, "Check for new") {
         *act = Some(Act::Check(newest));
     }
     let names = Rect::from_min_max(pos2(art.right() + 12.0, area.top()), pos2(area.right() - 290.0, area.bottom()));
@@ -137,12 +148,12 @@ fn group(app: &mut App, ui: &mut Ui, area: Rect, newest: usize, count: usize, op
 fn track(app: &mut App, ui: &mut Ui, area: Rect, index: usize, inside: bool, act: &mut Option<Act>) {
     let found = app.recent.saved[index].found();
     let again = !found && app.recent.saved[index].again().is_some();
-    let track = app.recent.saved[index].track.clone();
+    let track = app.recent.saved[index].track().clone();
     let ui = &mut ui.new_child(UiBuilder::new().id_salt(track.id).max_rect(area));
     let left = area.left() + if inside { 72.0 } else { 32.0 };
     let art = Rect::from_min_size(pos2(left, area.center().y - ART / 2.0), vec2(ART, ART));
-    let hovered = ui.rect_contains_pointer(area) && found;
-    if cover(app, ui, art, &track, hovered).clicked() && found {
+    let hovered = ui.rect_contains_pointer(area);
+    if cover(app, ui, art, &track, found, hovered).clicked() && found {
         *act = Some(Act::Play(index));
     }
     let remove = Rect::from_center_size(pos2(area.right() - 21.0, area.center().y), vec2(26.0, 26.0));

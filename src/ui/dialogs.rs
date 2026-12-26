@@ -8,7 +8,7 @@ use crate::{
     accounts::{APP_WINDOW, BROWSERS, Service},
     app::{App, Dialog},
     browser, install,
-    model::Naming,
+    model::{Naming, Theme},
     tools, update,
 };
 
@@ -163,6 +163,21 @@ fn settings(app: &mut App, ui: &mut Ui) {
             });
     });
     ui.separator();
+    ui.horizontal(|ui| {
+        ui.label("Theme");
+        let theme = app.prefs.theme;
+        ComboBox::from_id_salt("theme").icon(super::chevron).selected_text(theme.label()).width(160.0).show_ui(
+            ui,
+            |ui| {
+                for theme in Theme::ALL {
+                    ui.selectable_value(&mut app.prefs.theme, theme, theme.label());
+                }
+            },
+        );
+        if theme != app.prefs.theme {
+            super::set_theme(ui.ctx(), app.prefs.theme);
+        }
+    });
     tick(ui, &mut app.prefs.auto_update, "Update automatically");
     ui.horizontal(|ui| {
         let engine = tools::ytdlp_version().map(|version| format!(", yt-dlp {version}")).unwrap_or_default();
@@ -195,10 +210,11 @@ fn accounts(app: &mut App, ui: &mut Ui) {
     for service in Service::ALL {
         ui.separator();
         let source = app.accounts.get(&service).cloned();
+        let signing = app.signing_in.filter(|(signing, _)| *signing == service).map(|(_, browser)| browser);
         ui.horizontal(|ui| {
             ui.label(RichText::new(service.name()).family(bold()));
             ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                if app.signing_in == Some(service) {
+                if signing.is_some() {
                     if ui.button("Cancel").clicked() {
                         app.stop_connecting();
                     }
@@ -225,16 +241,19 @@ fn accounts(app: &mut App, ui: &mut Ui) {
                 }
             });
         });
-        let state = if app.signing_in == Some(service) {
-            "Sign in in the window that opens, then close that window.".into()
+        let name_of =
+            |browser: &str| BROWSERS.iter().find(|(id, _)| *id == browser).map_or("the browser", |found| found.1);
+        let state = if let Some(Some(browser)) = signing {
+            format!("Reading your session from {}.", name_of(browser))
+        } else if signing.is_some() {
+            // A Mac's browser keeps running after its last window closes.
+            let finish = if cfg!(target_os = "macos") { "quit that browser with ⌘Q" } else { "close that window" };
+            format!("Sign in in the window that opens, then {finish}.")
         } else {
             match source.as_deref() {
                 None => service.plan().into(),
                 Some(APP_WINDOW) => "Signed in.".into(),
-                Some(browser) => {
-                    let name = BROWSERS.iter().find(|(id, _)| *id == browser).map_or(browser, |(_, name)| name);
-                    format!("Using your session from {name}.")
-                }
+                Some(browser) => format!("Using your session from {}.", name_of(browser)),
             }
         };
         ui.add(Label::new(RichText::new(state).weak()).wrap());

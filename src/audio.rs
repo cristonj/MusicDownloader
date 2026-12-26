@@ -98,7 +98,8 @@ fn decode_spectrum(mut arguments: Vec<String>, seconds: f64, rate: Option<u32>, 
 }
 /// Judges a remote stream from its first minute, without downloading the rest.
 pub fn sample_stream(info: &crate::extractor::Extracted, cancel: &Cancel) -> Result<Spectrum> {
-    let url = info.url.clone().ok_or_else(|| Error::other("This source could not be sampled."))?;
+    let url = info.url.clone().filter(|url| url.starts_with("https://") || url.starts_with("http://"));
+    let url = url.ok_or_else(|| Error::other("This source could not be sampled."))?;
     // YouTube refuses a new stream until its stated time.
     if let Some(at) = info.available_at {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
@@ -112,7 +113,10 @@ pub fn sample_stream(info: &crate::extractor::Extracted, cancel: &Cancel) -> Res
         .filter(|(name, value)| !name.contains(['\r', '\n']) && !value.contains(['\r', '\n']))
         .map(|(name, value)| format!("{name}: {value}\r\n"))
         .collect();
-    decode_spectrum(args!["-headers", headers, "-i", url], 60.0, None, cancel)
+    // Fifteen seconds of silence from the server ends it, and a playlist can
+    // only lead to other web addresses.
+    let limits = args!["-rw_timeout", "15000000", "-protocol_whitelist", "http,https,httpproxy,tls,tcp,crypto"];
+    decode_spectrum([limits, args!["-headers", headers, "-i", url]].concat(), 60.0, None, cancel)
 }
 pub fn measure(path: &Path, cancel: &Cancel) -> Result<Measurement> {
     let _slot = CONVERSIONS.take(cancel)?;
