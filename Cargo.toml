@@ -39,6 +39,9 @@ windows-registry = "0.6"
 [dev-dependencies]
 egui-winit = { version = "0.38", default-features = false }
 
+[target.'cfg(windows)'.build-dependencies]
+winresource = { version = "0.1", default-features = false }
+
 [profile.release]
 codegen-units = 1
 lto = true

@@ -10,6 +10,7 @@ mod catalog;
 mod download;
 mod extractor;
 mod feed;
+mod icon;
 mod install;
 mod instance;
 mod model;
@@ -43,30 +44,13 @@ fn main() -> eframe::Result {
         .with_title("MusicDownloader")
         .with_inner_size([1000.0, 700.0])
         .with_min_inner_size([620.0, 420.0])
-        .with_icon(icon());
+        .with_icon(egui::IconData { rgba: icon::pixels(64), width: 64, height: 64 });
     let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native(
         "MusicDownloader",
         options,
         Box::new(|cc| Ok(Box::new(app::App::new(&cc.egui_ctx, instance, inputs)))),
     )
-}
-
-/// A plain down arrow, so the window can be told apart in the taskbar.
-fn icon() -> egui::IconData {
-    const SIZE: usize = 32;
-    let mut rgba = Vec::with_capacity(SIZE * SIZE * 4);
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let from_center = (x * 2 + 1).abs_diff(SIZE) / 2;
-            let stem = (3..16).contains(&y) && from_center < 4;
-            let head = (14..25).contains(&y) && from_center < 25 - y;
-            let tray = (27..30).contains(&y) && from_center < 13;
-            let on = stem || head || tray;
-            rgba.extend([58, 134, 230, if on { 255 } else { 0 }]);
-        }
-    }
-    egui::IconData { rgba, width: SIZE as u32, height: SIZE as u32 }
 }
 
 /// Sets up the bundled tools and runs each, for release builds to prove
