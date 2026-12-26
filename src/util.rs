@@ -288,11 +288,17 @@ pub struct Output {
     pub stderr: String,
 }
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
-/// Child processes still open, which closing the app must wait to stop.
+/// Work that must stop or tidy up before the app closes, chiefly child processes.
 pub fn running() -> usize {
     RUNNING.load(Ordering::Relaxed)
 }
-struct Running;
+pub struct Running;
+impl Running {
+    pub fn new() -> Self {
+        RUNNING.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
 impl Drop for Running {
     fn drop(&mut self) {
         RUNNING.fetch_sub(1, Ordering::Relaxed);
@@ -308,8 +314,7 @@ pub fn run(
     line: impl Fn(&str) -> bool + Sync,
 ) -> Result<Output> {
     cancel.check()?;
-    RUNNING.fetch_add(1, Ordering::Relaxed);
-    let _running = Running;
+    let _running = Running::new();
     let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let out = child.stdout.take().expect("piped");
     let err = child.stderr.take().expect("piped");

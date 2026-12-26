@@ -246,13 +246,10 @@ impl Preferences {
             _ => format!("{} kbps", self.bitrate),
         }
     }
-    /// What changes the exported file, as opposed to how the app looks.
+    /// Whether both save the same files in the same places.
     pub fn same_export(&self, other: &Self) -> bool {
-        self.format == other.format
-            && self.bitrate == other.bitrate
-            && self.sample_rate == other.sample_rate
-            && self.bit_depth == other.bit_depth
-            && self.protect_peaks == other.protect_peaks
+        let Self { theme, auto_update, playlist_files, .. } = *other;
+        Self { theme, auto_update, playlist_files, ..self.clone() } == *other
     }
 }
 pub fn vorbis_label(bitrate: u32) -> &'static str {
@@ -454,7 +451,8 @@ impl Track {
         let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let mut track = Self::new(stem, "", Provider::Local);
         track.extension = extension_for(&name);
-        track.file = Some(path.into());
+        // It is listed again next time, which can start in another folder.
+        track.file = Some(std::path::absolute(path)?);
         Ok(track)
     }
 }

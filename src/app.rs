@@ -28,7 +28,7 @@ use crate::{
     recent::{self, Recent},
     services::archive,
     tools, ui, update,
-    util::{Cancel, Error, Kind, Result, lock, parallel, write_whole},
+    util::{Cancel, Error, Kind, Result, Running, lock, parallel, write_whole},
 };
 
 type Change = Box<dyn FnOnce(&mut App) + Send>;
@@ -911,7 +911,9 @@ impl App {
         self.signing_in = Some((service, browser));
         self.account_error = None;
         let (mail, cancel) = (self.mail.clone(), self.signing.clone());
+        let running = Running::new();
         thread::spawn(move || {
+            let _running = running;
             let result = match browser {
                 Some(browser) => accounts::use_browser(service, browser, &cancel),
                 None => accounts::sign_in(service, &cancel),
@@ -935,7 +937,9 @@ impl App {
         self.accounts.remove(&service);
         self.account_error = None;
         let mail = self.mail.clone();
+        let running = Running::new();
         thread::spawn(move || {
+            let _running = running;
             let result = accounts::sign_out(service);
             mail.send(move |app| {
                 app.accounts = accounts::current();

@@ -51,7 +51,7 @@ pub fn fetch(track: &Track, folder: &Path, cancel: &Cancel, progress: impl Fn(f3
         })
     };
     let source = track.source_url.as_deref();
-    let mut failure = match source.map(&attempt) {
+    let mut failure = match source.map(attempt) {
         Some(Ok(file)) => return Ok(Fetched { file, replacement: None }),
         Some(Err(error)) => error,
         None => Error::other(track.error.as_deref().unwrap_or("This track has no downloadable audio.")),

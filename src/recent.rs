@@ -78,6 +78,8 @@ pub enum Row {
 }
 pub struct Recent {
     file: PathBuf,
+    /// The last line was never finished, so the next can't follow straight on.
+    cut_off: bool,
     /// Oldest first, as in the file.
     pub saved: Vec<Saved>,
     /// Where each song is in it.
@@ -91,11 +93,12 @@ pub struct Recent {
 }
 impl Recent {
     pub fn load(file: PathBuf) -> Self {
-        let text = fs::read_to_string(&file).unwrap_or_default();
+        let text = String::from_utf8_lossy(&fs::read(&file).unwrap_or_default()).into_owned();
         let lines = text.lines().filter_map(|line| serde_json::from_str(line).ok());
         let saved: Vec<Saved> = lines.map(Saved::new).collect();
         let mut recent = Self {
             file,
+            cut_off: !text.is_empty() && !text.ends_with('\n'),
             saved,
             places: HashMap::new(),
             find: String::new(),
@@ -120,7 +123,12 @@ impl Recent {
         self.saved.push(Saved::new(line));
         self.shown_for = None;
         let mut file = OpenOptions::new().create(true).append(true).open(&self.file)?;
-        Ok(file.write_all(format!("{json}\n").as_bytes())?)
+        let start = if self.cut_off { "\n" } else { "" };
+        // Until this one is known to be whole.
+        self.cut_off = true;
+        file.write_all(format!("{start}{json}\n").as_bytes())?;
+        self.cut_off = false;
+        Ok(())
     }
     /// Whether this song is still where an earlier download put it.
     pub fn has(&mut self, track: &Track) -> bool {
@@ -162,7 +170,10 @@ impl Recent {
             .map(|copy| if copy == 1 { format!("{title}.m3u8") } else { format!("{title} ({copy}).m3u8") })
             .map(|name| folder.join(name))
             .find(|file| !file.exists() || fs::read_to_string(file).is_ok_and(|text| text.starts_with(&mark)));
-        let songs: String = songs.into_iter().map(|(_, name)| name + "\n").collect();
+        let songs: String = songs
+            .into_iter()
+            .map(|(_, name)| if name.starts_with('#') { format!("./{name}\n") } else { name + "\n" })
+            .collect();
         write_whole(&file.unwrap_or_default(), (mark + &songs).as_bytes())
     }
     /// Forgets one entry, or all of them. The files stay.
@@ -185,6 +196,7 @@ impl Recent {
         self.clearing = false;
         self.index();
         self.shown_for = None;
+        self.cut_off = false;
         let lines = self.saved.iter().filter_map(|saved| serde_json::to_string(&saved.line).ok());
         write_whole(&self.file, lines.map(|line| line + "\n").collect::<String>().as_bytes())
     }
@@ -301,7 +313,7 @@ mod tests {
         let song = folder.path().join("song.mp3");
         fs::write(&song, "audio").unwrap();
         Recent::load(file.clone()).add(&track("One", None), &song).unwrap();
-        fs::OpenOptions::new().append(true).open(&file).unwrap().write_all(b"{\"cut off\n").unwrap();
+        fs::OpenOptions::new().append(true).open(&file).unwrap().write_all(b"{\"cut off").unwrap();
         Recent::load(file.clone()).add(&track("Two", None), Path::new("gone.mp3")).unwrap();
         let mut recent = Recent::load(file.clone());
         assert_eq!(recent.saved.iter().map(|x| x.track().title.as_str()).collect::<Vec<_>>(), ["One", "Two"]);
@@ -314,7 +326,7 @@ mod tests {
     fn a_playlist_file_keeps_the_playlists_order() {
         let folder = tempfile::tempdir().unwrap();
         let mut recent = Recent::load(folder.path().join("recent.jsonl"));
-        for (title, number) in [("B", 2), ("A", 1), ("Gone", 3)] {
+        for (title, number) in [("B", 2), ("A", 1), ("Gone", 3), ("#1", 4)] {
             let path = folder.path().join(format!("{title}.mp3"));
             if title != "Gone" {
                 fs::write(&path, "audio").unwrap();
@@ -328,7 +340,7 @@ mod tests {
         }
         let read = |name: &str| fs::read_to_string(folder.path().join(name)).unwrap();
         assert_eq!(read("Mix.m3u8"), "mine");
-        assert_eq!(read("Mix (2).m3u8"), "#EXTM3U\n#MusicDownloader Mix\nA.mp3\nB.mp3\n");
+        assert_eq!(read("Mix (2).m3u8"), "#EXTM3U\n#MusicDownloader Mix\nA.mp3\nB.mp3\n./#1.mp3\n");
         assert!(!folder.path().join("Mix (3).m3u8").exists());
         assert!(recent.has(&track("a", None)) && !recent.has(&track("Gone", None)));
     }

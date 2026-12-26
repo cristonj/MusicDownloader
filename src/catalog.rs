@@ -216,7 +216,9 @@ pub fn resolve(input: &str, cancel: &Cancel) -> Result<Listing> {
             track.status = Status::Matching;
         }
     }
-    if listing.tracks.len() > 1 {
+    // A playlist of one song can still grow.
+    let playlist = ["/playlist", "/sets/"].iter().any(|kind| url.path().contains(kind));
+    if playlist || listing.tracks.len() > 1 {
         // An artist's whole catalogue already comes as albums.
         for (track, number) in listing.tracks.iter_mut().zip(1..).filter(|(track, _)| track.collection.is_none()) {
             track.collection = Some(clip(&listing.title, 200));
