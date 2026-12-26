@@ -73,6 +73,8 @@ pub struct Notice {
     pub text: String,
     pub error: bool,
     pub folder: Option<PathBuf>,
+    /// What was just cleared, to put back.
+    pub undo: Vec<Track>,
     until: Instant,
 }
 /// First-run setup: what to install, then how far along it is.
@@ -154,6 +156,8 @@ pub struct App {
     pub new_version: Option<String>,
     pub checking_updates: bool,
     instance: Option<Instance>,
+    /// The saved list could be neither read nor set aside, so it is left alone.
+    keep_queue: bool,
     /// What to run once this copy has closed and let go of its files.
     successor: Option<PathBuf>,
 }
@@ -226,6 +230,7 @@ impl App {
             new_version: None,
             checking_updates: false,
             instance: Some(instance),
+            keep_queue: false,
             successor: None,
         };
         if !first_run {
@@ -242,7 +247,7 @@ impl App {
         }
         let links = links.join(" ");
         if self.setup.is_some() {
-            self.input = links;
+            self.input = format!("{} {links}", self.input).trim().into();
         } else {
             self.take_input(&links);
         }
@@ -359,7 +364,7 @@ impl App {
     pub fn notify(&mut self, text: impl Into<String>, error: bool) {
         // A problem stays until it is dismissed or something new is started.
         let until = Instant::now() + Duration::from_secs(8);
-        self.notice = Some(Notice { text: text.into(), error, folder: None, until });
+        self.notice = Some(Notice { text: text.into(), error, folder: None, undo: Vec::new(), until });
         self.ctx.request_repaint_after(until - Instant::now());
     }
     pub fn report(&mut self, result: Result<()>) {
@@ -572,6 +577,8 @@ impl App {
                         if !cancelled {
                             *track = Track { selected: track.selected, saved_before: track.saved_before, ..done };
                         } else if track.status == Status::Matching {
+                            // Only asking again starts it over, even after a restart.
+                            track.pending = Pending::Nothing;
                             track.fail("Stopped before its audio was found.");
                         }
                     }
@@ -606,11 +613,23 @@ impl App {
     }
     pub fn clear(&mut self) {
         self.imports.cancel();
-        self.tracks.retain(|track| track.status.working());
+        let (kept, cleared): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.tracks).into_iter().partition(|track| track.status.working());
+        self.tracks = kept;
         self.open = None;
         self.sources.clear();
         self.opened.clear();
+        let count = cleared.len();
+        self.notify(format!("Cleared {count} track{}.", if count == 1 { "" } else { "s" }), false);
+        if let Some(notice) = &mut self.notice {
+            notice.undo = cleared;
+        }
         self.save_queue();
+    }
+    pub fn undo_clear(&mut self) {
+        if let Some(notice) = self.notice.take() {
+            self.add(notice.undo);
+        }
     }
 
     // ---- Browsing
@@ -727,10 +746,11 @@ impl App {
             }
             let saved = format!("Saved {done} track{}.", if done == 1 { "" } else { "s" });
             self.save_queue();
-            self.notify(
-                if failed == 0 { saved } else { format!("{saved} {failed} failed; each says why.") },
-                failed > 0,
-            );
+            // Trouble keeping the lists is worth knowing, however it all went.
+            let trouble = self.notice.take().filter(|notice| notice.error).map(|notice| notice.text);
+            let summary = if failed == 0 { saved } else { format!("{saved} {failed} failed; each says why.") };
+            let text = [Some(summary), trouble.clone()].into_iter().flatten().collect::<Vec<_>>().join("\n");
+            self.notify(text, failed > 0 || trouble.is_some());
             if self.prefs.playlist_files {
                 let mut lists: Vec<(String, PathBuf)> = Vec::new();
                 for track in self.tracks.iter().filter(|track| self.run.binary_search(&track.id).is_ok()) {
@@ -911,23 +931,39 @@ impl App {
         self.signing.cancel();
     }
     pub fn disconnect(&mut self, service: Service) {
-        if let Err(error) = accounts::sign_out(service) {
-            self.account_error = Some((service, error.message));
-        }
-        self.accounts = accounts::current();
+        // The browser can take seconds to let go of its files.
+        self.accounts.remove(&service);
+        self.account_error = None;
+        let mail = self.mail.clone();
+        thread::spawn(move || {
+            let result = accounts::sign_out(service);
+            mail.send(move |app| {
+                app.accounts = accounts::current();
+                if let Err(error) = result {
+                    app.account_error = Some((service, error.message));
+                }
+            });
+        });
     }
 
     /// Unfinished tracks come back next time. Finished ones are in Recent.
     fn save_queue(&mut self) {
+        if self.keep_queue {
+            return;
+        }
         let left: Vec<&Track> = self.tracks.iter().filter(|track| track.status != Status::Done).collect();
         let result = write_whole(&queue_file(), &serde_json::to_vec(&left).unwrap_or_default());
         self.report(result);
     }
     fn restore_queue(&mut self) {
-        let Ok(json) = std::fs::read(queue_file()) else { return };
-        let Ok(left) = serde_json::from_slice(&json) else {
-            // Kept, since saving the next list would replace it.
-            let _ = std::fs::rename(queue_file(), queue_file().with_extension("damaged.json"));
+        let read = std::fs::read(queue_file());
+        if read.as_ref().is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
+            return;
+        }
+        let Some(left) = read.ok().and_then(|json| serde_json::from_slice(&json).ok()) else {
+            // Set aside, since saving the next list would replace it.
+            let aside = queue_file().with_extension("damaged.json");
+            self.keep_queue = std::fs::rename(queue_file(), aside).is_err();
             return self.notify("Last time's list couldn't be read.", true);
         };
         self.add(left);
@@ -1016,10 +1052,10 @@ impl eframe::App for App {
         while crate::util::running() > 0 && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
-        let _ = std::fs::remove_dir_all(tools::home().join("work"));
+        tools::clear_work();
         self.instance = None;
         if let Some(program) = &self.successor
-            && let Err(error) = update::start(program)
+            && let Err(error) = update::start(program, &links_in(&self.input).0)
         {
             eprintln!("{error}");
         }

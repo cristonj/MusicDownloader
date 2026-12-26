@@ -52,12 +52,25 @@ pub fn remove_all() {
     }
     let _ = fs::remove_dir(home());
 }
+/// Removes jobs that are over, or that a crash or a kill cut short.
+pub fn clear_work() {
+    for item in fs::read_dir(home().join("work")).into_iter().flatten().flatten() {
+        if item.file_name().to_string_lossy().starts_with("job-") {
+            let _ = fs::remove_dir_all(item.path());
+        }
+    }
+}
 /// Files a crash or a kill left behind, and versions replaced last time.
 pub fn clean_up() {
-    let _ = fs::remove_dir_all(home().join("work"));
+    clear_work();
     let current = installed();
     for item in fs::read_dir(home().join("tools")).into_iter().flatten().flatten() {
         let path = item.path();
+        let name = item.file_name().to_string_lossy().into_owned();
+        let ours = ["yt-dlp-", "ffmpeg-", "node-"].iter().any(|tool| name.starts_with(tool));
+        if !ours {
+            continue;
+        }
         if path.is_dir() && !current.values().any(|tool| Path::new(&tool.file).starts_with(item.file_name())) {
             let _ = fs::remove_dir_all(path);
         } else if path.extension().is_some_and(|kind| kind == "part") {

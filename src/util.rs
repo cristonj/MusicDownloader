@@ -125,11 +125,11 @@ impl Drop for Slot<'_> {
 
 /// Replaces a file in one step, so a crash leaves either the old or the new.
 pub fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
-    let new = path.with_extension("tmp");
-    let mut file = std::fs::File::create(&new)?;
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(path))?;
     file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(std::fs::rename(&new, path)?)
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 /// Runs `work` over every item on a few threads, keeping the items' order.

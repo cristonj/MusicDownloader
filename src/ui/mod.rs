@@ -253,10 +253,11 @@ fn notices(app: &mut App, ui: &mut Ui) {
         });
     }
     let Some(notice) = &app.notice else { return };
-    let (mut close, mut open) = (false, None);
+    let (mut close, mut open, mut undo) = (false, None, false);
     Panel::bottom("notice").frame(frame).show(ui, |ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             close = cross(ui, "Dismiss").clicked();
+            undo = !notice.undo.is_empty() && ui.button("Undo").clicked();
             if let Some(path) = &notice.folder
                 && ui.button("Show in folder").clicked()
             {
@@ -271,7 +272,9 @@ fn notices(app: &mut App, ui: &mut Ui) {
     if let Some(path) = open {
         reveal(&path);
     }
-    if close {
+    if undo {
+        app.undo_clear();
+    } else if close {
         app.notice = None;
     }
 }

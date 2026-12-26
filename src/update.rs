@@ -134,8 +134,8 @@ pub fn clean_up() {
         ["download", "replaced", "unpacked"].iter().for_each(|purpose| remove(&beside(&installed, purpose)));
     }
 }
-pub fn start(program: &Path) -> Result<()> {
-    Command::new(program).spawn()?;
+pub fn start(program: &Path, inputs: &[String]) -> Result<()> {
+    Command::new(program).args(inputs).spawn()?;
     Ok(())
 }
 

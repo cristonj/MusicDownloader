@@ -123,16 +123,20 @@ pub fn revision() -> u64 {
 }
 fn set(service: Service, source: Option<&str>, jar: Option<Jar>) -> Result<()> {
     let mut state = lock(&STATE);
+    let mut accounts = state.accounts.clone();
     match source {
-        Some(source) => state.accounts.insert(service, source.into()),
-        None => state.accounts.remove(&service),
+        Some(source) => accounts.insert(service, source.into()),
+        None => accounts.remove(&service),
     };
+    // What is shown should never differ from what the next start will read.
+    write_whole(&file(), &serde_json::to_vec(&accounts).unwrap_or_default())?;
+    state.accounts = accounts;
     match jar {
         Some(jar) => state.jars.insert(service, jar),
         None => state.jars.remove(&service),
     };
     state.revision += 1;
-    write_whole(&file(), &serde_json::to_vec(&state.accounts).unwrap_or_default())
+    Ok(())
 }
 
 fn jar_from(service: Service, cookies: &[browser::Cookie]) -> Jar {
@@ -205,8 +209,9 @@ pub fn use_browser(service: Service, name: &str, cancel: &Cancel) -> Result<()> 
     Ok(())
 }
 pub fn sign_out(service: Service) -> Result<()> {
-    set(service, None, None)?;
-    browser::forget_sign_in(service.key())
+    // The session goes even if the note of it can't be changed.
+    let forgotten = browser::forget_sign_in(service.key());
+    set(service, None, None).and(forgotten)
 }
 
 /// yt-dlp's arguments for the account a link belongs to, if one is connected.
