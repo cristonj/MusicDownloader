@@ -1,0 +1,89 @@
+# Publishes a version once: when Cargo.toml's version reaches main and has no
+# release yet. Installed apps find it through GitHub's latest release.
+name: Release
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+concurrency: release
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          published=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name')
+          grep -qxF "$tag" <<< "$published" || echo "tag=$tag" >> "$GITHUB_OUTPUT"
+  build:
+    needs: version
+    if: needs.version.outputs.tag
+    strategy:
+      matrix:
+        include:
+          - { os: windows-latest, file: MusicDownloader-Windows.exe }
+          - { os: macos-latest, file: MusicDownloader-Mac }
+          - { os: ubuntu-22.04, file: MusicDownloader-Linux }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ runner.os == 'macOS' && 'x86_64-apple-darwin,aarch64-apple-darwin' || '' }}
+      - if: runner.os == 'Windows'
+        run: cargo build --release --locked && cp target/release/musicdownloader.exe ${{ matrix.file }}
+        shell: bash
+      - if: runner.os == 'Linux'
+        run: cargo build --release --locked && cp target/release/musicdownloader ${{ matrix.file }}
+      - if: runner.os == 'macOS'
+        run: |
+          cargo build --release --locked --target x86_64-apple-darwin --target aarch64-apple-darwin
+          lipo -create target/*-apple-darwin/release/musicdownloader -output ${{ matrix.file }}
+          codesign --force --sign - ${{ matrix.file }}
+      # Proves the packaged program can set itself up on a clean machine.
+      - run: ./${{ matrix.file }} --self-test
+        shell: bash
+      # A Mac opens a program from Finder only inside an app folder.
+      - if: runner.os == 'macOS'
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          app=MusicDownloader.app/Contents
+          mkdir -p $app/MacOS
+          cp ${{ matrix.file }} $app/MacOS/MusicDownloader
+          plutil -create xml1 $app/Info.plist
+          plutil -insert CFBundleExecutable -string MusicDownloader $app/Info.plist
+          plutil -insert CFBundleIdentifier -string com.cristonj.musicdownloader $app/Info.plist
+          plutil -insert CFBundleName -string MusicDownloader $app/Info.plist
+          plutil -insert CFBundlePackageType -string APPL $app/Info.plist
+          plutil -insert CFBundleShortVersionString -string "${TAG#v}" $app/Info.plist
+          plutil -insert NSHighResolutionCapable -bool true $app/Info.plist
+          codesign --force --deep --sign - MusicDownloader.app
+          ditto -c -k --keepParent MusicDownloader.app MusicDownloader-Mac.zip
+          rm ${{ matrix.file }}
+      # Downloads lose the permission to run; an archive keeps it.
+      - if: runner.os == 'Linux'
+        run: chmod +x ${{ matrix.file }} && tar czf MusicDownloader-Linux.tar.gz ${{ matrix.file }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.file }}
+          path: MusicDownloader-*
+  publish:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: gh release create "$TAG" MusicDownloader-* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" --generate-notes --latest
