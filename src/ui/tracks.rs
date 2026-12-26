@@ -94,7 +94,7 @@ fn header(app: &mut App, ui: &mut Ui) {
         }
         ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
-                .add_enabled(!app.tracks.is_empty(), Button::new("Clear"))
+                .add_enabled(app.tracks.iter().any(|track| !track.status.working()), Button::new("Clear"))
                 .on_hover_text("Empty the list. Saved files stay.")
                 .clicked()
             {

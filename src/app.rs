@@ -145,6 +145,7 @@ pub struct App {
     pub accounts: accounts::Accounts,
     /// Which service, and the browser its session is being read from, if any.
     pub signing_in: Option<(Service, Option<&'static str>)>,
+    pub signing_out: Option<Service>,
     pub account_error: Option<(Service, String)>,
     signing: Cancel,
     /// Stops whatever else is still going when the app closes.
@@ -223,6 +224,7 @@ impl App {
             previewing: Cancel::default(),
             accounts: accounts::current(),
             signing_in: None,
+            signing_out: None,
             account_error: None,
             signing: Cancel::default(),
             closing: Cancel::default(),
@@ -942,7 +944,7 @@ impl App {
     }
     pub fn disconnect(&mut self, service: Service) {
         // The browser can take seconds to let go of its files.
-        self.accounts.remove(&service);
+        self.signing_out = Some(service);
         self.account_error = None;
         let mail = self.mail.clone();
         let running = Running::new();
@@ -950,6 +952,7 @@ impl App {
             let _running = running;
             let result = accounts::sign_out(service);
             mail.send(move |app| {
+                app.signing_out = None;
                 app.accounts = accounts::current();
                 if let Err(error) = result {
                     app.account_error = Some((service, error.message));

@@ -226,11 +226,12 @@ pub fn sign_out(service: Service) -> Result<()> {
 /// yt-dlp writes back to its cookie file, so each run gets its own copy.
 pub fn arguments(url: &str, work: &Path, cancel: &Cancel) -> Result<Vec<String>> {
     let Some(service) = Service::for_url(url) else { return Ok(Vec::new()) };
+    // Asked only once no sign-out is under way, which could be ending this one.
+    let _reading = lock(&READING);
     let Some(source) = current().remove(&service) else { return Ok(Vec::new()) };
     if source != APP_WINDOW {
         return Ok(vec!["--cookies-from-browser".into(), source]);
     }
-    let _reading = lock(&READING);
     let fresh = lock(&STATE)
         .jars
         .get(&service)

@@ -219,12 +219,14 @@ fn accounts(app: &mut App, ui: &mut Ui) {
                         app.stop_connecting();
                     }
                     busy(ui);
+                } else if app.signing_out == Some(service) {
+                    busy(ui);
                 } else if source.is_some() {
-                    if ui.button("Sign out").clicked() {
+                    if ui.add_enabled(app.signing_out.is_none(), Button::new("Sign out")).clicked() {
                         app.disconnect(service);
                     }
                 } else {
-                    let idle = app.signing_in.is_none();
+                    let idle = app.signing_in.is_none() && app.signing_out.is_none();
                     ui.add_enabled_ui(idle, |ui| {
                         ui.menu_button("From a browser", |ui| {
                             ui.label(RichText::new("Use the session you already have in").size(SMALL).weak());
@@ -249,6 +251,8 @@ fn accounts(app: &mut App, ui: &mut Ui) {
             // A Mac's browser keeps running after its last window closes.
             let finish = if cfg!(target_os = "macos") { "quit that browser with ⌘Q" } else { "close that window" };
             format!("Sign in in the window that opens, then {finish}.")
+        } else if app.signing_out == Some(service) {
+            "Signing out.".into()
         } else {
             match source.as_deref() {
                 None => service.plan().into(),
