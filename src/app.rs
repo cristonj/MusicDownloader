@@ -580,9 +580,10 @@ impl App {
             parallel(&tracks, 6, |_, track| {
                 let id = track.id;
                 let done = catalog::complete(track.clone(), &cancel);
-                let cancelled = cancel.is_cancelled();
+                // Asked as it arrives, since Stop can be pressed while it waits.
+                let cancel = cancel.clone();
                 mail.send(move |app| {
-                    if let Some(track) = app.track(id).filter(|_| !cancelled) {
+                    if let Some(track) = app.track(id).filter(|_| !cancel.is_cancelled()) {
                         *track = Track { selected: track.selected, saved_before: track.saved_before, ..done };
                     }
                 });
@@ -634,8 +635,12 @@ impl App {
         self.save_queue();
     }
     pub fn undo_clear(&mut self) {
-        if let Some((tracks, _)) = self.cleared.take() {
+        // Without room for them all, they stay on offer.
+        let fits = |(tracks, _): &mut (Vec<Track>, Instant)| self.tracks.len() + tracks.len() <= MAX_TRACKS;
+        if let Some((tracks, _)) = self.cleared.take_if(fits) {
             self.add(tracks);
+        } else {
+            self.notify(format!("The list holds up to {MAX_TRACKS} tracks. Remove some to undo this."), true);
         }
     }
 
