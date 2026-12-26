@@ -213,6 +213,11 @@ pub fn use_browser(service: Service, name: &str, cancel: &Cancel) -> Result<()> 
 pub fn sign_out(service: Service) -> Result<()> {
     // The session goes even if the note of it can't be changed.
     let _reading = lock(&READING);
+    {
+        let mut state = lock(&STATE);
+        state.jars.remove(&service);
+        state.revision += 1;
+    }
     let forgotten = browser::forget_sign_in(service.key());
     set(service, None, None).and(forgotten)
 }

@@ -252,12 +252,21 @@ fn notices(app: &mut App, ui: &mut Ui) {
             });
         });
     }
+    if let Some(count) = app.cleared.as_ref().map(|(tracks, _)| tracks.len()) {
+        Panel::bottom("cleared").frame(frame).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(format!("Cleared {count} track{}.", if count == 1 { "" } else { "s" }));
+                if ui.button("Undo").clicked() {
+                    app.undo_clear();
+                }
+            });
+        });
+    }
     let Some(notice) = &app.notice else { return };
-    let (mut close, mut open, mut undo) = (false, None, false);
+    let (mut close, mut open) = (false, None);
     Panel::bottom("notice").frame(frame).show(ui, |ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             close = cross(ui, "Dismiss").clicked();
-            undo = !notice.undo.is_empty() && ui.button("Undo").clicked();
             if let Some(path) = &notice.folder
                 && ui.button("Show in folder").clicked()
             {
@@ -272,9 +281,7 @@ fn notices(app: &mut App, ui: &mut Ui) {
     if let Some(path) = open {
         reveal(&path);
     }
-    if undo {
-        app.undo_clear();
-    } else if close {
+    if close {
         app.notice = None;
     }
 }

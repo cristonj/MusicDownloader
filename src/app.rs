@@ -73,8 +73,6 @@ pub struct Notice {
     pub text: String,
     pub error: bool,
     pub folder: Option<PathBuf>,
-    /// What was just cleared, to put back.
-    pub undo: Vec<Track>,
     until: Instant,
 }
 /// First-run setup: what to install, then how far along it is.
@@ -119,6 +117,8 @@ pub struct App {
     pub recent: Recent,
     pub dialog: Option<Dialog>,
     pub notice: Option<Notice>,
+    /// What was just cleared, and until when it can be put back.
+    pub cleared: Option<(Vec<Track>, Instant)>,
     pub input: String,
     /// The track whose details are open.
     pub open: Option<u64>,
@@ -204,6 +204,7 @@ impl App {
             recent: Recent::load(tools::home().join("recent.jsonl")),
             dialog: None,
             notice: None,
+            cleared: None,
             input: String::new(),
             open: None,
             art: ArtCache::new(ctx),
@@ -366,7 +367,7 @@ impl App {
     pub fn notify(&mut self, text: impl Into<String>, error: bool) {
         // A problem stays until it is dismissed or something new is started.
         let until = Instant::now() + Duration::from_secs(8);
-        self.notice = Some(Notice { text: text.into(), error, folder: None, undo: Vec::new(), until });
+        self.notice = Some(Notice { text: text.into(), error, folder: None, until });
         self.ctx.request_repaint_after(until - Instant::now());
     }
     pub fn report(&mut self, result: Result<()>) {
@@ -579,14 +580,8 @@ impl App {
                 let done = catalog::complete(track.clone(), &cancel);
                 let cancelled = cancel.is_cancelled();
                 mail.send(move |app| {
-                    if let Some(track) = app.track(id) {
-                        if !cancelled {
-                            *track = Track { selected: track.selected, saved_before: track.saved_before, ..done };
-                        } else if track.status == Status::Matching {
-                            // Only asking again starts it over, even after a restart.
-                            track.pending = Pending::Nothing;
-                            track.fail("Stopped before its audio was found.");
-                        }
+                    if let Some(track) = app.track(id).filter(|_| !cancelled) {
+                        *track = Track { selected: track.selected, saved_before: track.saved_before, ..done };
                     }
                 });
             });
@@ -606,6 +601,12 @@ impl App {
     }
     pub fn stop_adding(&mut self) {
         self.imports.cancel();
+        for track in self.tracks.iter_mut().filter(|track| track.status == Status::Matching) {
+            // Only asking again starts it over, even after a restart.
+            track.pending = Pending::Nothing;
+            track.fail("Stopped before its audio was found.");
+        }
+        self.save_queue();
     }
     pub fn remove(&mut self, id: u64) {
         if let Some(export) = self.exports.get(&id) {
@@ -625,16 +626,14 @@ impl App {
         self.open = None;
         self.sources.clear();
         self.opened.clear();
-        let count = cleared.len();
-        self.notify(format!("Cleared {count} track{}.", if count == 1 { "" } else { "s" }), false);
-        if let Some(notice) = &mut self.notice {
-            notice.undo = cleared;
-        }
+        let time = Duration::from_secs(12);
+        self.cleared = (!cleared.is_empty()).then(|| (cleared, Instant::now() + time));
+        self.ctx.request_repaint_after(time);
         self.save_queue();
     }
     pub fn undo_clear(&mut self) {
-        if let Some(notice) = self.notice.take() {
-            self.add(notice.undo);
+        if let Some((tracks, _)) = self.cleared.take() {
+            self.add(tracks);
         }
     }
 
@@ -975,7 +974,8 @@ impl App {
         }
         let Some(left) = read.ok().and_then(|json| serde_json::from_slice(&json).ok()) else {
             // Set aside, since saving the next list would replace it.
-            let aside = queue_file().with_extension("damaged.json");
+            let now = chrono::Local::now().format("%Y%m%d-%H%M%S");
+            let aside = queue_file().with_extension(format!("damaged-{now}.json"));
             self.keep_queue = std::fs::rename(queue_file(), aside).is_err();
             return self.notify("Last time's list couldn't be read.", true);
         };
@@ -1037,6 +1037,9 @@ impl eframe::App for App {
         self.art.begin_frame();
         if self.notice.as_ref().is_some_and(|notice| !notice.error && Instant::now() >= notice.until) {
             self.notice = None;
+        }
+        if self.cleared.as_ref().is_some_and(|(_, until)| Instant::now() >= *until) {
+            self.cleared = None;
         }
         if let Some(Preview::Playing(playing)) = &self.preview {
             if playing.finished() {
